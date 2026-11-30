@@ -18,7 +18,10 @@ module uart_rx #(
     output logic       data_valid,
 
     // Goes high for one clock cycle if the stop bit is invalid.
-    output logic       framing_error
+    output logic       framing_error,
+    
+    // Expose the synchronized RX signal for ILA debugging.
+    output logic       rx_sync
 );
 
     // Number of FPGA clock cycles in one UART bit.
@@ -58,7 +61,7 @@ module uart_rx #(
     // --------------------------------------------------------
 
     logic rx_meta;
-    logic rx_sync;
+    
 
     always_ff @(posedge clk) begin
         if (reset) begin

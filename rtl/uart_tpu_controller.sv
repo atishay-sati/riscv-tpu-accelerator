@@ -1,3 +1,4 @@
+
 `timescale 1ns / 1ps
 
 module uart_tpu_controller (
@@ -13,64 +14,32 @@ module uart_tpu_controller (
     // UART RECEIVER INTERFACE
     // ========================================================
 
-    // Byte received from uart_rx.
     input logic [7:0] rx_data,
-
-    // One-clock-cycle pulse when rx_data contains a new byte.
     input logic rx_data_valid,
-
-    // One-clock-cycle pulse if UART detects an invalid stop bit.
     input logic rx_framing_error,
 
     // ========================================================
-    // TPU INPUT WRITE INTERFACE
+    // CPU DATA MEMORY EXTERNAL WRITE INTERFACE
     // ========================================================
 
-    // These three signals connect directly to the matching
-    // external input-write ports on tpu_top.
-
-    output logic       input_write_enable,
-    output logic [9:0] input_write_address,
-    output logic [7:0] input_write_data,
+    output logic external_write_enable,
+    output logic [31:0] external_write_address,
+    output logic [7:0] external_write_data,
 
     // ========================================================
-    // TPU CONTROL INTERFACE
+    // PACKET HANDSHAKE
     // ========================================================
 
-    // One-clock-cycle pulse to start TPU inference.
-    output logic tpu_start,
-
-    // TPU asserts done when inference has completed.
-    input logic tpu_done,
-
-    // TPU's predicted class, from 0 through 31.
-    input logic [4:0] predicted_class,
+    // Asserted after the system has transmitted the prediction.
+    // Allows the controller to accept another image packet.
+    input logic packet_ack,
 
     // ========================================================
-    // UART TRANSMITTER INTERFACE
+    // PACKET STATUS
     // ========================================================
 
-    // Byte to send through uart_tx.
-    output logic [7:0] tx_data,
-
-    // One-clock-cycle pulse requesting transmission.
-    output logic tx_start,
-
-    // One-clock-cycle pulse when uart_tx finishes.
-    input logic tx_done,
-
-    // ========================================================
-    // STATUS OUTPUTS
-    // ========================================================
-
-    // High while receiving pixels, running inference,
-    // or transmitting the result.
+    output logic packet_received,
     output logic controller_busy,
-
-    // One-clock-cycle pulse when a complete result is transmitted.
-    output logic packet_done,
-
-    // One-clock-cycle pulse when a UART framing error occurs.
     output logic packet_error
 
 );
@@ -79,25 +48,18 @@ module uart_tpu_controller (
     // PACKET CONFIGURATION
     // ========================================================
 
-    // Python sends this byte before sending the image.
     localparam logic [7:0] PACKET_HEADER = 8'hAA;
-
-    // Each image contains 28 * 28 = 784 pixels.
     localparam integer IMAGE_SIZE = 784;
 
     // ========================================================
     // CONTROLLER STATES
     // ========================================================
 
-    typedef enum logic [2:0] {
-
-        IDLE,           // Wait for packet header.
-        RECEIVE_PIXELS, // Receive and write 784 pixels.
-        START_TPU,      // Pulse TPU start.
-        WAIT_TPU,       // Wait for inference completion.
-        START_TX,       // Request result transmission.
-        WAIT_TX         // Wait for UART transmission completion.
-
+    typedef enum logic [1:0] {
+        IDLE,
+        RECEIVE_PIXELS,
+        FINALIZE_PACKET,
+        COMPLETE
     } state_t;
 
     state_t state;
@@ -106,13 +68,7 @@ module uart_tpu_controller (
     // PIXEL COUNTER
     // ========================================================
 
-    // Tracks the destination address for the next pixel.
-    //
-    // Valid addresses:
-    // 0 through 783.
-    //
-    // Ten bits are needed to represent this range.
-
+    // Counts pixel addresses from 0 through 783.
     logic [9:0] pixel_count;
 
     // ========================================================
@@ -123,23 +79,19 @@ module uart_tpu_controller (
 
         if (reset) begin
 
-            // Reset the controller to its idle state.
+            // Reset the FSM.
             state <= IDLE;
 
             // Reset the pixel counter.
             pixel_count <= 10'd0;
 
-            // Disable all output pulses.
-            input_write_enable <= 1'b0;
-            input_write_address <= 10'd0;
-            input_write_data <= 8'd0;
+            // Disable external memory writes.
+            external_write_enable <= 1'b0;
+            external_write_address <= 32'd0;
+            external_write_data <= 8'd0;
 
-            tpu_start <= 1'b0;
-
-            tx_data <= 8'd0;
-            tx_start <= 1'b0;
-
-            packet_done <= 1'b0;
+            // Clear packet status.
+            packet_received <= 1'b0;
             packet_error <= 1'b0;
 
         end
@@ -149,33 +101,26 @@ module uart_tpu_controller (
             // ------------------------------------------------
             // DEFAULT OUTPUT VALUES
             // ------------------------------------------------
-            // These signals are pulses. Clear them every cycle
-            // unless a state explicitly asserts them.
-            // ------------------------------------------------
 
-            input_write_enable <= 1'b0;
-            tpu_start <= 1'b0;
-            tx_start <= 1'b0;
+            // External writes are one-cycle pulses.
+            external_write_enable <= 1'b0;
 
-            packet_done <= 1'b0;
+            // Packet errors are one-cycle pulses.
             packet_error <= 1'b0;
 
             // ------------------------------------------------
             // UART FRAMING ERROR HANDLING
             // ------------------------------------------------
-            // If a framing error happens during packet reception,
-            // abandon the incomplete packet and return to IDLE.
-            // A new packet must begin with 0xAA.
-            // ------------------------------------------------
 
             if (rx_framing_error) begin
 
+                packet_error <= 1'b1;
+
+                // Abandon an incomplete packet.
                 if (state == RECEIVE_PIXELS) begin
 
                     state <= IDLE;
                     pixel_count <= 10'd0;
-
-                    packet_error <= 1'b1;
 
                 end
 
@@ -186,68 +131,52 @@ module uart_tpu_controller (
                 case (state)
 
                     // ========================================
-                    // IDLE: WAIT FOR PACKET HEADER
+                    // IDLE: WAIT FOR HEADER
                     // ========================================
 
                     IDLE: begin
 
                         pixel_count <= 10'd0;
 
-                        // Ignore incoming bytes until the header
-                        // byte 0xAA arrives.
-
                         if (rx_data_valid &&
                             (rx_data == PACKET_HEADER)) begin
 
-                            // A new image packet has started.
                             state <= RECEIVE_PIXELS;
 
                         end
 
                     end
 
+
                     // ========================================
-                    // RECEIVE_PIXELS: RECEIVE 784 PIXELS
+                    // RECEIVE_PIXELS: RECEIVE 784 BYTES
                     // ========================================
 
                     RECEIVE_PIXELS: begin
 
-                        // Only process bytes when UART RX reports
-                        // that a complete byte has arrived.
-
                         if (rx_data_valid) begin
 
-                            // Write the received pixel into the
-                            // TPU input memory.
-                            //
-                            // The TPU captures this registered
-                            // write pulse on the next rising edge.
+                            // Write the received pixel into CPU RAM.
+                            external_write_enable <= 1'b1;
 
-                            input_write_enable <= 1'b1;
+                            // Pixel addresses are byte addresses.
+                            external_write_address <=
+                                {22'd0, pixel_count};
 
-                            input_write_address <= pixel_count;
+                            external_write_data <= rx_data;
 
-                            input_write_data <= rx_data;
-
-                            // Check whether this is pixel 783,
-                            // the final pixel in the image.
-
+                            // Check for the final pixel.
                             if (pixel_count == IMAGE_SIZE - 1) begin
 
-                                // All 784 pixels have been received.
-                                //
-                                // Move to START_TPU. The final
-                                // registered memory write will be
-                                // captured before tpu_start is
-                                // observed by the TPU.
-
-                                state <= START_TPU;
+                                // Allow the final registered write
+                                // to reach data_memory before
+                                // releasing the CPU from reset.
+                                state <= FINALIZE_PACKET;
 
                             end
 
                             else begin
 
-                                // Advance to the next pixel address.
                                 pixel_count <= pixel_count + 1'b1;
 
                             end
@@ -256,80 +185,47 @@ module uart_tpu_controller (
 
                     end
 
+
                     // ========================================
-                    // START_TPU: START INFERENCE
+                    // FINALIZE_PACKET
                     // ========================================
 
-                    START_TPU: begin
+                    FINALIZE_PACKET: begin
 
-                        // Pulse start for exactly one clock cycle.
-                        tpu_start <= 1'b1;
+                        // The final external write is sampled by
+                        // data_memory on this clock edge.
 
-                        // Move on to waiting for inference.
-                        state <= WAIT_TPU;
+                        packet_received <= 1'b1;
+
+                        state <= COMPLETE;
 
                     end
 
-                    // ========================================
-                    // WAIT_TPU: WAIT FOR INFERENCE
-                    // ========================================
-
-                    WAIT_TPU: begin
-
-                        // The TPU asserts done when all 32 output
-                        // scores have been calculated and its
-                        // predicted_class output is ready.
-
-                        if (tpu_done) begin
-
-                            state <= START_TX;
-
-                        end
-
-                    end
 
                     // ========================================
-                    // START_TX: SEND THE PREDICTED CLASS
+                    // COMPLETE: WAIT FOR SYSTEM ACKNOWLEDGMENT
                     // ========================================
 
-                    START_TX: begin
+                    COMPLETE: begin
 
-                        // The predicted class is between 0 and 31.
-                        //
-                        // Send it as one unsigned byte.
-                        // The upper three bits are zero.
+                        // Keep packet_received HIGH while the CPU
+                        // processes the image and the UART sends
+                        // the prediction.
 
-                        tx_data <= {3'b000, predicted_class};
+                        if (packet_ack) begin
 
-                        // Request one UART transmission.
-                        tx_start <= 1'b1;
+                            // The previous transaction is finished.
+                            packet_received <= 1'b0;
 
-                        state <= WAIT_TX;
-
-                    end
-
-                    // ========================================
-                    // WAIT_TX: WAIT FOR UART TRANSMISSION
-                    // ========================================
-
-                    WAIT_TX: begin
-
-                        // Wait until uart_tx reports that the
-                        // complete result byte was transmitted.
-
-                        if (tx_done) begin
-
-                            // The complete image transaction is done.
-                            packet_done <= 1'b1;
-
-                            // Return to idle for the next image.
-                            state <= IDLE;
-
+                            // Prepare to receive another image.
                             pixel_count <= 10'd0;
 
+                            state <= IDLE;
+
                         end
 
                     end
+
 
                     // ========================================
                     // DEFAULT STATE RECOVERY
@@ -339,6 +235,7 @@ module uart_tpu_controller (
 
                         state <= IDLE;
                         pixel_count <= 10'd0;
+                        packet_received <= 1'b0;
 
                     end
 
@@ -351,12 +248,14 @@ module uart_tpu_controller (
     end
 
     // ========================================================
-    // STATUS OUTPUT
+    // STATUS OUTPUTS
     // ========================================================
 
-    // The controller is busy whenever it is not waiting for
-    // a new packet header.
-
-    assign controller_busy = (state != IDLE);
+    // Busy while receiving or finalizing the image.
+    // COMPLETE is not considered receiver-busy because the
+    // controller is waiting for the CPU and UART transaction.
+    assign controller_busy =
+        (state == RECEIVE_PIXELS) ||
+        (state == FINALIZE_PACKET);
 
 endmodule

@@ -25,3 +25,16 @@ venv/
 # Operating system
 .DS_Store
 Thumbs.db
+
+# Vivado generated project files
+*.bit
+*.bin
+*.mcs
+*.prm
+*.dcp
+*.rpt
+*.pb
+*.xsa
+
+# Vivado crash logs
+hs_err_pid*.log

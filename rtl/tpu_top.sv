@@ -1,4 +1,3 @@
-
 `timescale 1ns / 1ps
 
 module tpu_top #(
@@ -7,7 +6,7 @@ module tpu_top #(
     parameter ADDR_WIDTH = 32,
 
     // --------------------------------------------------------
-    // MEMORY FILE LOCATIONS
+    // ORIGINAL MEMORY FILE LOCATIONS
     // --------------------------------------------------------
 
     parameter HIDDEN_WEIGHTS_FILE =
@@ -25,9 +24,8 @@ module tpu_top #(
     parameter INPUT_PIXELS_FILE =
         "mem_files/dense_layer_test/input_pixels.mem",
 
-    // Set to 1 for the original file-based simulation.
-    // Set to 0 when an external interface (such as UART)
-    // supplies the 784 image pixels at runtime.
+    // Set to 1 for file-based simulation.
+    // Set to 0 when UART supplies the image.
     parameter bit LOAD_INPUT_FROM_FILE = 1'b1,
 
     parameter OUTPUT_WEIGHTS_FILE =
@@ -47,28 +45,20 @@ module tpu_top #(
     input  logic reset,
     input  logic start,
 
-    // --------------------------------------------------------
-    // EXTERNAL INPUT IMAGE WRITE INTERFACE
-    // --------------------------------------------------------
-
-    // Assert for one clock cycle to write one pixel into
-    // input_memory. The UART controller will drive these.
+    // External input image write interface.
     input  logic        input_write_enable,
-
-    // Address of the pixel being written: 0 through 783.
     input  logic [9:0]  input_write_address,
-
-    // Unsigned 8-bit pixel value being written.
     input  logic [7:0]  input_write_data,
 
-    // Final predicted class: 0 through 31.
+    // Final predicted class.
     output logic [4:0] predicted_class,
 
-    // High while the TPU is processing an image.
+    // TPU status.
     output logic busy,
+    output logic done,
 
-    // High for one cycle when inference is complete.
-    output logic done
+    // Number of clock cycles used by the last inference.
+    output logic [31:0] inference_cycles
 );
 
 
@@ -79,6 +69,7 @@ module tpu_top #(
     localparam INPUT_FEATURES  = 784;
     localparam HIDDEN_NEURONS  = 128;
     localparam OUTPUT_CLASSES = 32;
+
 
     // ========================================================
     // TOP-LEVEL FSM
@@ -94,13 +85,34 @@ module tpu_top #(
 
     logic [2:0] state;
 
-    // Start signals sent to the two dense-layer controllers.
     logic hidden_start;
     logic output_start;
 
-    // Completion signals returned by the controllers.
     logic hidden_done;
     logic output_done;
+
+
+    // ========================================================
+    // HARDWARE INFERENCE CYCLE COUNTER
+    // ========================================================
+
+    // Internal 32-bit counter.
+    //
+    // It:
+    //   1. Resets when a new inference is accepted.
+    //   2. Increments during TPU execution.
+    //   3. Stops when the TPU reaches FINISHED.
+    //   4. Holds its final value until the next inference.
+    //
+    // At 100 MHz:
+    //   1 cycle = 10 ns
+    //   100,000 cycles = 1 ms
+
+    logic [31:0] inference_cycle_counter;
+
+    // Expose the measured cycle count through the module output.
+    assign inference_cycles = inference_cycle_counter;
+
 
     // ========================================================
     // SHARED SYSTOLIC ARRAY INTERFACE
@@ -134,53 +146,124 @@ module tpu_top #(
     logic signed [ACC_WIDTH+2:0]
         shared_partial_sums [0:7];
 
+
     // ========================================================
-    // INTERNAL MEMORY ARRAYS
+    // INPUT MEMORY
     // ========================================================
 
-    // Input image: 784 adjusted unsigned pixel values.
     logic [7:0] input_memory [0:783];
 
-    // Hidden layer: 128 * 784 = 100,352 weights.
-    logic signed [7:0] hidden_weight_memory [0:100351];
+
+    // ========================================================
+    // ORIGINAL WEIGHT SOURCE MEMORIES
+    // ========================================================
+
+    // These memories load the original neuron-major .mem files.
+    //
+    // Initialization code below distributes their contents
+    // into the eight bank arrays.
+    //
+    // IMPORTANT:
+    // We must verify that Vivado synthesizes this initialization
+    // into the intended BRAM initialization data.
+
+    logic signed [7:0] hidden_weight_source [0:100351];
+
+    logic signed [7:0] output_weight_source [0:4095];
+
+
+    // ========================================================
+    // HIDDEN LAYER: EIGHT WEIGHT BANKS
+    // ========================================================
+
+    // Each bank stores 16 neurons.
+    //
+    // 16 neurons * 784 features = 12,544 weights per bank.
+    //
+    // Bank 0 stores neurons 0, 8, 16, ...
+    // Bank 1 stores neurons 1, 9, 17, ...
+    // ...
+    // Bank 7 stores neurons 7, 15, 23, ...
+
+    logic signed [7:0] hidden_weight_bank0 [0:12543];
+    logic signed [7:0] hidden_weight_bank1 [0:12543];
+    logic signed [7:0] hidden_weight_bank2 [0:12543];
+    logic signed [7:0] hidden_weight_bank3 [0:12543];
+    logic signed [7:0] hidden_weight_bank4 [0:12543];
+    logic signed [7:0] hidden_weight_bank5 [0:12543];
+    logic signed [7:0] hidden_weight_bank6 [0:12543];
+    logic signed [7:0] hidden_weight_bank7 [0:12543];
+
+
+    // ========================================================
+    // HIDDEN LAYER PARAMETER MEMORIES
+    // ========================================================
 
     logic signed [31:0] hidden_bias_memory [0:127];
+
     logic signed [31:0] hidden_multiplier_memory [0:127];
+
     logic signed [7:0] hidden_shift_memory [0:127];
 
-    // Output layer: 32 * 128 = 4,096 weights.
-    logic signed [7:0] output_weight_memory [0:4095];
+
+    // ========================================================
+    // OUTPUT LAYER: EIGHT WEIGHT BANKS
+    // ========================================================
+
+    // Each bank stores four output classes.
+    //
+    // 4 classes * 128 features = 512 weights per bank.
+    //
+    // Bank 0 stores classes 0, 8, 16, 24.
+    // Bank 1 stores classes 1, 9, 17, 25.
+    // ...
+    // Bank 7 stores classes 7, 15, 23, 31.
+
+    logic signed [7:0] output_weight_bank0 [0:511];
+    logic signed [7:0] output_weight_bank1 [0:511];
+    logic signed [7:0] output_weight_bank2 [0:511];
+    logic signed [7:0] output_weight_bank3 [0:511];
+    logic signed [7:0] output_weight_bank4 [0:511];
+    logic signed [7:0] output_weight_bank5 [0:511];
+    logic signed [7:0] output_weight_bank6 [0:511];
+    logic signed [7:0] output_weight_bank7 [0:511];
+
+
+    // ========================================================
+    // OUTPUT LAYER PARAMETER MEMORIES
+    // ========================================================
 
     logic signed [31:0] output_bias_memory [0:31];
+
     logic signed [31:0] output_multiplier_memory [0:31];
+
     logic signed [7:0] output_shift_memory [0:31];
+
 
     // ========================================================
     // INTERMEDIATE ACTIVATION BUFFER
     // ========================================================
 
-    // Stores the 128 outputs produced by the hidden layer.
-    // Hidden output is signed INT8 with zero point -128.
-    // The output layer expects adjusted unsigned activations:
-    //
-    // adjusted_activation = hidden_result + 128
-
     logic [7:0] hidden_activation_buffer [0:127];
+
 
     // ========================================================
     // FINAL OUTPUT SCORE MEMORY
     // ========================================================
 
-    // The output layer writes 32 signed INT8 class scores here.
     logic signed [7:0] output_scores [0:31];
+
 
     // ========================================================
     // HIDDEN LAYER MEMORY INTERFACE
     // ========================================================
 
-    logic hidden_weight_read_enable;
-    logic [ADDR_WIDTH-1:0] hidden_weight_address;
-    logic signed [7:0] hidden_weight_data;
+    logic [7:0] hidden_weight_bank_read_enable;
+
+    logic [ADDR_WIDTH-1:0] hidden_weight_bank_address;
+
+    logic signed [DATA_WIDTH-1:0]
+        hidden_weight_bank_data [0:7];
 
     logic hidden_activation_read_enable;
     logic [ADDR_WIDTH-1:0] hidden_activation_address;
@@ -207,13 +290,17 @@ module tpu_top #(
 
     logic hidden_busy;
 
+
     // ========================================================
     // OUTPUT LAYER MEMORY INTERFACE
     // ========================================================
 
-    logic output_weight_read_enable;
-    logic [ADDR_WIDTH-1:0] output_weight_address;
-    logic signed [7:0] output_weight_data;
+    logic [7:0] output_weight_bank_read_enable;
+
+    logic [ADDR_WIDTH-1:0] output_weight_bank_address;
+
+    logic signed [DATA_WIDTH-1:0]
+        output_weight_bank_data [0:7];
 
     logic output_activation_read_enable;
     logic [ADDR_WIDTH-1:0] output_activation_address;
@@ -240,34 +327,32 @@ module tpu_top #(
 
     logic output_busy;
 
+
     // ========================================================
-    // SEQUENTIAL ARGMAX SIGNALS
+    // ARGMAX SIGNALS
     // ========================================================
 
-    // Selects which output score is currently being examined.
-    // Five bits address classes 0 through 31.
     logic [4:0] argmax_counter;
 
-    // Highest score found so far.
-    // Nine bits allow initialization to -129, below the
-    // minimum signed INT8 score of -128.
     logic signed [8:0] argmax_best_score;
 
-    // Class index corresponding to the best score.
     logic [4:0] argmax_best_index;
 
-    // Current output score, sign-extended from 8 to 9 bits.
     logic signed [8:0] argmax_current_score;
 
-    // Select one score using the current counter value.
     assign argmax_current_score = {
         output_scores[argmax_counter][7],
         output_scores[argmax_counter]
     };
 
+
     // ========================================================
-    // MEMORY INITIALIZATION
+    // WEIGHT BANK INITIALIZATION
     // ========================================================
+
+    integer neuron;
+    integer feature;
+    integer bank_address;
 
     initial begin
 
@@ -275,72 +360,225 @@ module tpu_top #(
         $display("LOADING TPU MODEL MEMORIES");
         $display("========================================");
 
-        $readmemh(HIDDEN_WEIGHTS_FILE, hidden_weight_memory);
+
+        // ----------------------------------------------------
+        // LOAD ORIGINAL HIDDEN WEIGHTS
+        // ----------------------------------------------------
+
+        $readmemh(
+            HIDDEN_WEIGHTS_FILE,
+            hidden_weight_source
+        );
+
+
+        // ----------------------------------------------------
+        // DISTRIBUTE HIDDEN WEIGHTS INTO EIGHT BANKS
+        // ----------------------------------------------------
+
+        // Original flat address:
+        //
+        // neuron * 784 + feature
+        //
+        // Bank selection:
+        //
+        // neuron % 8
+        //
+        // Local bank address:
+        //
+        // (neuron / 8) * 784 + feature
+
+        for (neuron = 0; neuron < 128; neuron = neuron + 1) begin
+
+            for (feature = 0; feature < 784; feature = feature + 1) begin
+
+                bank_address = (neuron / 8) * 784 + feature;
+
+                case (neuron % 8)
+
+                    0: hidden_weight_bank0[bank_address] =
+                        hidden_weight_source[neuron * 784 + feature];
+
+                    1: hidden_weight_bank1[bank_address] =
+                        hidden_weight_source[neuron * 784 + feature];
+
+                    2: hidden_weight_bank2[bank_address] =
+                        hidden_weight_source[neuron * 784 + feature];
+
+                    3: hidden_weight_bank3[bank_address] =
+                        hidden_weight_source[neuron * 784 + feature];
+
+                    4: hidden_weight_bank4[bank_address] =
+                        hidden_weight_source[neuron * 784 + feature];
+
+                    5: hidden_weight_bank5[bank_address] =
+                        hidden_weight_source[neuron * 784 + feature];
+
+                    6: hidden_weight_bank6[bank_address] =
+                        hidden_weight_source[neuron * 784 + feature];
+
+                    7: hidden_weight_bank7[bank_address] =
+                        hidden_weight_source[neuron * 784 + feature];
+
+                endcase
+
+            end
+
+        end
+
+
+        // ----------------------------------------------------
+        // LOAD HIDDEN LAYER PARAMETERS
+        // ----------------------------------------------------
+
         $readmemh(HIDDEN_BIASES_FILE, hidden_bias_memory);
+
         $readmemh(HIDDEN_MULTIPLIERS_FILE, hidden_multiplier_memory);
+
         $readmemh(HIDDEN_SHIFTS_FILE, hidden_shift_memory);
 
-        // Preserve the original input-file workflow for the
-        // existing TPU verification testbench. For UART-based
-        // deployment, set LOAD_INPUT_FROM_FILE to 0 instead.
+
+        // ----------------------------------------------------
+        // LOAD INPUT IMAGE IF REQUESTED
+        // ----------------------------------------------------
+
         if (LOAD_INPUT_FROM_FILE) begin
+
             $readmemh(INPUT_PIXELS_FILE, input_memory);
+
             $display("Input image loaded from: %s", INPUT_PIXELS_FILE);
-        end
-        else begin
-            $display("Input image will be supplied externally.");
+
         end
 
-        $readmemh(OUTPUT_WEIGHTS_FILE, output_weight_memory);
+        else begin
+
+            $display("Input image will be supplied externally.");
+
+        end
+
+
+        // ----------------------------------------------------
+        // LOAD ORIGINAL OUTPUT WEIGHTS
+        // ----------------------------------------------------
+
+        $readmemh(
+            OUTPUT_WEIGHTS_FILE,
+            output_weight_source
+        );
+
+
+        // ----------------------------------------------------
+        // DISTRIBUTE OUTPUT WEIGHTS INTO EIGHT BANKS
+        // ----------------------------------------------------
+
+        // Original flat address:
+        //
+        // class * 128 + feature
+        //
+        // Bank selection:
+        //
+        // class % 8
+        //
+        // Local bank address:
+        //
+        // (class / 8) * 128 + feature
+
+        for (neuron = 0; neuron < 32; neuron = neuron + 1) begin
+
+            for (feature = 0; feature < 128; feature = feature + 1) begin
+
+                bank_address = (neuron / 8) * 128 + feature;
+
+                case (neuron % 8)
+
+                    0: output_weight_bank0[bank_address] =
+                        output_weight_source[neuron * 128 + feature];
+
+                    1: output_weight_bank1[bank_address] =
+                        output_weight_source[neuron * 128 + feature];
+
+                    2: output_weight_bank2[bank_address] =
+                        output_weight_source[neuron * 128 + feature];
+
+                    3: output_weight_bank3[bank_address] =
+                        output_weight_source[neuron * 128 + feature];
+
+                    4: output_weight_bank4[bank_address] =
+                        output_weight_source[neuron * 128 + feature];
+
+                    5: output_weight_bank5[bank_address] =
+                        output_weight_source[neuron * 128 + feature];
+
+                    6: output_weight_bank6[bank_address] =
+                        output_weight_source[neuron * 128 + feature];
+
+                    7: output_weight_bank7[bank_address] =
+                        output_weight_source[neuron * 128 + feature];
+
+                endcase
+
+            end
+
+        end
+
+
+        // ----------------------------------------------------
+        // LOAD OUTPUT LAYER PARAMETERS
+        // ----------------------------------------------------
+
         $readmemh(OUTPUT_BIASES_FILE, output_bias_memory);
+
         $readmemh(OUTPUT_MULTIPLIERS_FILE, output_multiplier_memory);
+
         $readmemh(OUTPUT_SHIFTS_FILE, output_shift_memory);
 
+
+        $display("Hidden weight banking initialization complete.");
+        $display("Output weight banking initialization complete.");
         $display("All TPU model memories loaded.");
         $display("");
 
     end
+
 
     // ========================================================
     // CONTROLLER START SIGNALS
     // ========================================================
 
     assign hidden_start = (state == START_HIDDEN);
+
     assign output_start = (state == START_OUTPUT);
 
     assign hidden_result_ready = 1'b1;
+
     assign output_result_ready = 1'b1;
+
 
     // ========================================================
     // SHARED TILE ENGINE CONTROL
     // ========================================================
 
-    // Only one dense layer is active at a time.
-    // Therefore, their tile start requests can be combined.
     assign shared_tile_start =
         hidden_tile_start | output_tile_start;
 
-    // Select the active layer's tile data.
-    // The top-level FSM stays in WAIT_HIDDEN while the hidden
-    // layer uses the engine, and WAIT_OUTPUT while the output
-    // layer uses it. The selected inputs remain stable during
-    // each tile operation.
 
     always_comb begin
 
         // Default to hidden-layer tile data.
         shared_weight_tile = hidden_weight_tile;
+
         shared_activation_tile = hidden_activation_tile;
 
-        // Select output-layer tile data during output inference.
+        // Select output-layer data during output inference.
         if (state == START_OUTPUT || state == WAIT_OUTPUT) begin
 
             shared_weight_tile = output_weight_tile;
+
             shared_activation_tile = output_activation_tile;
 
         end
 
     end
+
 
     // ========================================================
     // ONE SHARED DENSE TILE CONTROLLER
@@ -365,6 +603,7 @@ module tpu_top #(
 
     );
 
+
     // ========================================================
     // HIDDEN LAYER CONTROLLER
     // ========================================================
@@ -382,9 +621,9 @@ module tpu_top #(
         .input_features(32'd784),
         .output_neurons(32'd128),
 
-        .weight_read_enable(hidden_weight_read_enable),
-        .weight_address(hidden_weight_address),
-        .weight_data(hidden_weight_data),
+        .weight_bank_read_enable(hidden_weight_bank_read_enable),
+        .weight_bank_address(hidden_weight_bank_address),
+        .weight_bank_data(hidden_weight_bank_data),
 
         .activation_read_enable(hidden_activation_read_enable),
         .activation_address(hidden_activation_address),
@@ -416,12 +655,15 @@ module tpu_top #(
         .done(hidden_done),
 
         .tile_start(hidden_tile_start),
+
         .shared_weight_tile(hidden_weight_tile),
         .shared_activation_tile(hidden_activation_tile),
+
         .shared_partial_sums(shared_partial_sums),
         .shared_tile_done(shared_tile_done)
 
     );
+
 
     // ========================================================
     // OUTPUT LAYER CONTROLLER
@@ -440,9 +682,9 @@ module tpu_top #(
         .input_features(32'd128),
         .output_neurons(32'd32),
 
-        .weight_read_enable(output_weight_read_enable),
-        .weight_address(output_weight_address),
-        .weight_data(output_weight_data),
+        .weight_bank_read_enable(output_weight_bank_read_enable),
+        .weight_bank_address(output_weight_bank_address),
+        .weight_bank_data(output_weight_bank_data),
 
         .activation_read_enable(output_activation_read_enable),
         .activation_address(output_activation_address),
@@ -474,12 +716,15 @@ module tpu_top #(
         .done(output_done),
 
         .tile_start(output_tile_start),
+
         .shared_weight_tile(output_weight_tile),
         .shared_activation_tile(output_activation_tile),
+
         .shared_partial_sums(shared_partial_sums),
         .shared_tile_done(shared_tile_done)
 
     );
+
 
     // ========================================================
     // SYNCHRONOUS MEMORY READS AND RESULT WRITES
@@ -491,29 +736,64 @@ module tpu_top #(
         // EXTERNAL INPUT IMAGE WRITES
         // ----------------------------------------------------
 
-        // The UART controller writes one pixel per received
-        // byte. Only accept writes while the TPU is idle, so
-        // the input image cannot change during inference.
         if (input_write_enable &&
             (input_write_address < INPUT_FEATURES) &&
             (state == IDLE)) begin
 
-
-             input_memory[input_write_address] <= input_write_data;
+            input_memory[input_write_address] <= input_write_data;
 
         end
 
+
         // ----------------------------------------------------
-        // HIDDEN LAYER MEMORY READS
+        // HIDDEN LAYER: EIGHT PARALLEL WEIGHT READS
         // ----------------------------------------------------
 
-        if (hidden_weight_read_enable)
-            hidden_weight_data <=
-                hidden_weight_memory[hidden_weight_address];
+        if (hidden_weight_bank_read_enable[0])
+            hidden_weight_bank_data[0] <=
+                hidden_weight_bank0[hidden_weight_bank_address];
+
+        if (hidden_weight_bank_read_enable[1])
+            hidden_weight_bank_data[1] <=
+                hidden_weight_bank1[hidden_weight_bank_address];
+
+        if (hidden_weight_bank_read_enable[2])
+            hidden_weight_bank_data[2] <=
+                hidden_weight_bank2[hidden_weight_bank_address];
+
+        if (hidden_weight_bank_read_enable[3])
+            hidden_weight_bank_data[3] <=
+                hidden_weight_bank3[hidden_weight_bank_address];
+
+        if (hidden_weight_bank_read_enable[4])
+            hidden_weight_bank_data[4] <=
+                hidden_weight_bank4[hidden_weight_bank_address];
+
+        if (hidden_weight_bank_read_enable[5])
+            hidden_weight_bank_data[5] <=
+                hidden_weight_bank5[hidden_weight_bank_address];
+
+        if (hidden_weight_bank_read_enable[6])
+            hidden_weight_bank_data[6] <=
+                hidden_weight_bank6[hidden_weight_bank_address];
+
+        if (hidden_weight_bank_read_enable[7])
+            hidden_weight_bank_data[7] <=
+                hidden_weight_bank7[hidden_weight_bank_address];
+
+
+        // ----------------------------------------------------
+        // HIDDEN LAYER ACTIVATION READ
+        // ----------------------------------------------------
 
         if (hidden_activation_read_enable)
             hidden_activation_data <=
                 input_memory[hidden_activation_address];
+
+
+        // ----------------------------------------------------
+        // HIDDEN LAYER PARAMETER READS
+        // ----------------------------------------------------
 
         if (hidden_bias_read_enable)
             hidden_bias_data <=
@@ -527,6 +807,7 @@ module tpu_top #(
             hidden_shift_data <=
                 hidden_shift_memory[hidden_shift_address];
 
+
         // ----------------------------------------------------
         // HIDDEN LAYER RESULT WRITES
         // ----------------------------------------------------
@@ -539,17 +820,56 @@ module tpu_top #(
 
         end
 
+
         // ----------------------------------------------------
-        // OUTPUT LAYER MEMORY READS
+        // OUTPUT LAYER: EIGHT PARALLEL WEIGHT READS
         // ----------------------------------------------------
 
-        if (output_weight_read_enable)
-            output_weight_data <=
-                output_weight_memory[output_weight_address];
+        if (output_weight_bank_read_enable[0])
+            output_weight_bank_data[0] <=
+                output_weight_bank0[output_weight_bank_address];
+
+        if (output_weight_bank_read_enable[1])
+            output_weight_bank_data[1] <=
+                output_weight_bank1[output_weight_bank_address];
+
+        if (output_weight_bank_read_enable[2])
+            output_weight_bank_data[2] <=
+                output_weight_bank2[output_weight_bank_address];
+
+        if (output_weight_bank_read_enable[3])
+            output_weight_bank_data[3] <=
+                output_weight_bank3[output_weight_bank_address];
+
+        if (output_weight_bank_read_enable[4])
+            output_weight_bank_data[4] <=
+                output_weight_bank4[output_weight_bank_address];
+
+        if (output_weight_bank_read_enable[5])
+            output_weight_bank_data[5] <=
+                output_weight_bank5[output_weight_bank_address];
+
+        if (output_weight_bank_read_enable[6])
+            output_weight_bank_data[6] <=
+                output_weight_bank6[output_weight_bank_address];
+
+        if (output_weight_bank_read_enable[7])
+            output_weight_bank_data[7] <=
+                output_weight_bank7[output_weight_bank_address];
+
+
+        // ----------------------------------------------------
+        // OUTPUT LAYER ACTIVATION READ
+        // ----------------------------------------------------
 
         if (output_activation_read_enable)
             output_activation_data <=
                 hidden_activation_buffer[output_activation_address];
+
+
+        // ----------------------------------------------------
+        // OUTPUT LAYER PARAMETER READS
+        // ----------------------------------------------------
 
         if (output_bias_read_enable)
             output_bias_data <=
@@ -562,6 +882,7 @@ module tpu_top #(
         if (output_shift_read_enable)
             output_shift_data <=
                 output_shift_memory[output_shift_address];
+
 
         // ----------------------------------------------------
         // FINAL OUTPUT WRITES
@@ -577,6 +898,7 @@ module tpu_top #(
 
     end
 
+
     // ========================================================
     // TOP-LEVEL CONTROL FSM WITH SEQUENTIAL ARGMAX
     // ========================================================
@@ -585,15 +907,14 @@ module tpu_top #(
 
         if (reset) begin
 
-            // Return the TPU to its idle state.
             state <= IDLE;
 
-            // Clear the previous prediction.
             predicted_class <= 5'd0;
 
-            // Reset argmax tracking registers.
             argmax_counter <= 5'd0;
+
             argmax_best_score <= -9'sd129;
+
             argmax_best_index <= 5'd0;
 
         end
@@ -602,10 +923,6 @@ module tpu_top #(
 
             case (state)
 
-                // ------------------------------------------------
-                // IDLE
-                // ------------------------------------------------
-
                 IDLE: begin
 
                     if (start)
@@ -613,15 +930,13 @@ module tpu_top #(
 
                 end
 
-                // ------------------------------------------------
-                // HIDDEN LAYER
-                // ------------------------------------------------
 
                 START_HIDDEN: begin
 
                     state <= WAIT_HIDDEN;
 
                 end
+
 
                 WAIT_HIDDEN: begin
 
@@ -630,9 +945,6 @@ module tpu_top #(
 
                 end
 
-                // ------------------------------------------------
-                // OUTPUT LAYER
-                // ------------------------------------------------
 
                 START_OUTPUT: begin
 
@@ -640,15 +952,13 @@ module tpu_top #(
 
                 end
 
+
                 WAIT_OUTPUT: begin
 
                     if (output_done) begin
 
-                        // Prepare to scan all 32 output scores.
                         argmax_counter <= 5'd0;
 
-                        // Initialize below the minimum possible
-                        // signed INT8 output score.
                         argmax_best_score <= -9'sd129;
 
                         argmax_best_index <= 5'd0;
@@ -659,31 +969,25 @@ module tpu_top #(
 
                 end
 
-                // ------------------------------------------------
-                // SEQUENTIAL ARGMAX
-                // ------------------------------------------------
 
                 FIND_MAX: begin
 
-                    // Compare the current score against the
-                    // highest score found so far.
-                    //
-                    // Strict greater-than preserves the original
-                    // behavior: ties select the first class.
+                    // Strict greater-than means ties select
+                    // the first class encountered.
 
                     if (argmax_current_score > argmax_best_score) begin
 
                         argmax_best_score <= argmax_current_score;
+
                         argmax_best_index <= argmax_counter;
 
                     end
 
-                    // Check whether class 31 is the final score.
                     if (argmax_counter == 5'd31) begin
 
-                        // Handle class 31 winning in this same cycle.
-                        // Nonblocking assignments mean best_index
-                        // would otherwise still contain its old value.
+                        // Account for a possible class 31 win
+                        // in the current cycle.
+
                         if (argmax_current_score > argmax_best_score)
                             predicted_class <= argmax_counter;
 
@@ -696,16 +1000,12 @@ module tpu_top #(
 
                     else begin
 
-                        // Advance to the next class.
                         argmax_counter <= argmax_counter + 1'b1;
 
                     end
 
                 end
 
-                // ------------------------------------------------
-                // FINISHED
-                // ------------------------------------------------
 
                 FINISHED: begin
 
@@ -713,9 +1013,6 @@ module tpu_top #(
 
                 end
 
-                // ------------------------------------------------
-                // DEFAULT
-                // ------------------------------------------------
 
                 default: begin
 
@@ -729,14 +1026,57 @@ module tpu_top #(
 
     end
 
+
+    // ========================================================
+    // HARDWARE INFERENCE CYCLE COUNTER
+    // ========================================================
+
+    always_ff @(posedge clk) begin
+
+        if (reset) begin
+
+            inference_cycle_counter <= 32'd0;
+
+        end
+
+        // Keep the counter cleared whenever the TPU is idle.
+        //
+        // This eliminates the dependency on the CPU's start
+        // signal when clearing the counter.
+        //
+        // When start is accepted, the current state is IDLE,
+        // so the counter remains zero on that clock edge.
+        //
+        // On the following clock edge, the state is
+        // START_HIDDEN and counting begins.
+
+        else if (state == IDLE) begin
+
+            inference_cycle_counter <= 32'd0;
+
+        end
+
+        // Count every cycle while the TPU is executing.
+        //
+        // FINISHED is excluded so the final count is held
+        // stable while done is asserted.
+
+        else if (state != FINISHED) begin
+
+            inference_cycle_counter <=
+                inference_cycle_counter + 1'b1;
+
+        end
+
+    end
+
+
     // ========================================================
     // TOP-LEVEL STATUS SIGNALS
     // ========================================================
 
-    // done is asserted for one clock cycle while in FINISHED.
     assign done = (state == FINISHED);
 
-    // busy is high during inference and argmax processing.
     assign busy = (state != IDLE) && (state != FINISHED);
 
 endmodule
