@@ -478,6 +478,7 @@ module rv32i_cpu #(
     // 16. TPU ACCELERATOR
     //========================================================
 
+    
     tpu_top #(
 
         .DATA_WIDTH             (DATA_WIDTH),
@@ -508,6 +509,25 @@ module rv32i_cpu #(
         .input_write_address   (tpu_input_write_address),
         .input_write_data      (tpu_input_write_data),
 
+        // Training write ports (disabled for now).
+        .hidden_weight_write_enable  (1'b0),
+        .hidden_weight_write_bank    (3'd0),
+        .hidden_weight_write_address(14'd0),
+        .hidden_weight_write_data    (8'sd0),
+
+        .output_weight_write_enable  (1'b0),
+        .output_weight_write_bank    (3'd0),
+        .output_weight_write_address(9'd0),
+        .output_weight_write_data    (8'sd0),
+
+        .hidden_bias_write_enable    (1'b0),
+        .hidden_bias_write_address  (7'd0),
+        .hidden_bias_write_data     (32'sd0),
+
+        .output_bias_write_enable    (1'b0),
+        .output_bias_write_address  (5'd0),
+        .output_bias_write_data     (32'sd0),
+
         .predicted_class       (tpu_predicted_class_internal),
 
         .busy                  (tpu_busy_internal),
@@ -516,6 +536,7 @@ module rv32i_cpu #(
         .inference_cycles      (tpu_inference_cycles_internal)
 
     );
+
 
 
     //========================================================

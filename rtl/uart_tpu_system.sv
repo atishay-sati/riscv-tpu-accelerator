@@ -606,26 +606,26 @@ module uart_tpu_system #(
     // program completion, and illegal instruction detection.
     //============================================================
 
-    ila_tpu_debug ila_debug (
+    //ila_tpu_debug ila_debug (
 
-        .clk(clk),
+        //.clk(clk),
 
-        // Probe 0: CPU program counter (32 bits).
-        .probe0(cpu_pc),
+        //// Probe 0: CPU program counter (32 bits).
+        //.probe0(cpu_pc),
 
-        // Probe 1: Current instruction (32 bits).
-        .probe1(cpu_instruction),
+        //// Probe 1: Current instruction (32 bits).
+        //.probe1(cpu_instruction),
 
-        // Probe 2: CPU control unit state (3 bits).
-        .probe2(cpu_state),
+        //// Probe 2: CPU control unit state (3 bits).
+        //.probe2(cpu_state),
 
-        // Probe 3: CPU program completion (1 bit).
-        .probe3(program_done),
+        //// Probe 3: CPU program completion (1 bit).
+        //.probe3(program_done),
 
-        // Probe 4: Illegal instruction detection (1 bit).
-        .probe4(cpu_illegal_instruction)
+        //// Probe 4: Illegal instruction detection (1 bit).
+        //.probe4(cpu_illegal_instruction)
 
-    );
+    //);
 
 
 endmodule

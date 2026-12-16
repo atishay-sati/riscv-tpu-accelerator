@@ -1,3 +1,4 @@
+
 `timescale 1ns / 1ps
 
 module tpu_top #(
@@ -50,6 +51,38 @@ module tpu_top #(
     input  logic [9:0]  input_write_address,
     input  logic [7:0]  input_write_data,
 
+    // ========================================================
+    // RUNTIME TRAINING MEMORY WRITE INTERFACES
+    // ========================================================
+
+    // Hidden weight write interface.
+    // One weight is written per clock cycle.
+    // Bank selects one of the eight hidden weight banks.
+
+    input logic hidden_weight_write_enable,
+    input logic [2:0] hidden_weight_write_bank,
+    input logic [13:0] hidden_weight_write_address,
+    input logic signed [7:0] hidden_weight_write_data,
+
+    // Output weight write interface.
+
+    input logic output_weight_write_enable,
+    input logic [2:0] output_weight_write_bank,
+    input logic [8:0] output_weight_write_address,
+    input logic signed [7:0] output_weight_write_data,
+
+    // Hidden bias write interface.
+
+    input logic hidden_bias_write_enable,
+    input logic [6:0] hidden_bias_write_address,
+    input logic signed [31:0] hidden_bias_write_data,
+
+    // Output bias write interface.
+
+    input logic output_bias_write_enable,
+    input logic [4:0] output_bias_write_address,
+    input logic signed [31:0] output_bias_write_data,
+
     // Final predicted class.
     output logic [4:0] predicted_class,
 
@@ -96,21 +129,8 @@ module tpu_top #(
     // HARDWARE INFERENCE CYCLE COUNTER
     // ========================================================
 
-    // Internal 32-bit counter.
-    //
-    // It:
-    //   1. Resets when a new inference is accepted.
-    //   2. Increments during TPU execution.
-    //   3. Stops when the TPU reaches FINISHED.
-    //   4. Holds its final value until the next inference.
-    //
-    // At 100 MHz:
-    //   1 cycle = 10 ns
-    //   100,000 cycles = 1 ms
-
     logic [31:0] inference_cycle_counter;
 
-    // Expose the measured cycle count through the module output.
     assign inference_cycles = inference_cycle_counter;
 
 
@@ -158,15 +178,6 @@ module tpu_top #(
     // ORIGINAL WEIGHT SOURCE MEMORIES
     // ========================================================
 
-    // These memories load the original neuron-major .mem files.
-    //
-    // Initialization code below distributes their contents
-    // into the eight bank arrays.
-    //
-    // IMPORTANT:
-    // We must verify that Vivado synthesizes this initialization
-    // into the intended BRAM initialization data.
-
     logic signed [7:0] hidden_weight_source [0:100351];
 
     logic signed [7:0] output_weight_source [0:4095];
@@ -175,15 +186,6 @@ module tpu_top #(
     // ========================================================
     // HIDDEN LAYER: EIGHT WEIGHT BANKS
     // ========================================================
-
-    // Each bank stores 16 neurons.
-    //
-    // 16 neurons * 784 features = 12,544 weights per bank.
-    //
-    // Bank 0 stores neurons 0, 8, 16, ...
-    // Bank 1 stores neurons 1, 9, 17, ...
-    // ...
-    // Bank 7 stores neurons 7, 15, 23, ...
 
     logic signed [7:0] hidden_weight_bank0 [0:12543];
     logic signed [7:0] hidden_weight_bank1 [0:12543];
@@ -209,15 +211,6 @@ module tpu_top #(
     // ========================================================
     // OUTPUT LAYER: EIGHT WEIGHT BANKS
     // ========================================================
-
-    // Each bank stores four output classes.
-    //
-    // 4 classes * 128 features = 512 weights per bank.
-    //
-    // Bank 0 stores classes 0, 8, 16, 24.
-    // Bank 1 stores classes 1, 9, 17, 25.
-    // ...
-    // Bank 7 stores classes 7, 15, 23, 31.
 
     logic signed [7:0] output_weight_bank0 [0:511];
     logic signed [7:0] output_weight_bank1 [0:511];
@@ -360,32 +353,14 @@ module tpu_top #(
         $display("LOADING TPU MODEL MEMORIES");
         $display("========================================");
 
-
-        // ----------------------------------------------------
         // LOAD ORIGINAL HIDDEN WEIGHTS
-        // ----------------------------------------------------
 
         $readmemh(
             HIDDEN_WEIGHTS_FILE,
             hidden_weight_source
         );
 
-
-        // ----------------------------------------------------
         // DISTRIBUTE HIDDEN WEIGHTS INTO EIGHT BANKS
-        // ----------------------------------------------------
-
-        // Original flat address:
-        //
-        // neuron * 784 + feature
-        //
-        // Bank selection:
-        //
-        // neuron % 8
-        //
-        // Local bank address:
-        //
-        // (neuron / 8) * 784 + feature
 
         for (neuron = 0; neuron < 128; neuron = neuron + 1) begin
 
@@ -425,10 +400,7 @@ module tpu_top #(
 
         end
 
-
-        // ----------------------------------------------------
         // LOAD HIDDEN LAYER PARAMETERS
-        // ----------------------------------------------------
 
         $readmemh(HIDDEN_BIASES_FILE, hidden_bias_memory);
 
@@ -436,10 +408,7 @@ module tpu_top #(
 
         $readmemh(HIDDEN_SHIFTS_FILE, hidden_shift_memory);
 
-
-        // ----------------------------------------------------
         // LOAD INPUT IMAGE IF REQUESTED
-        // ----------------------------------------------------
 
         if (LOAD_INPUT_FROM_FILE) begin
 
@@ -455,32 +424,14 @@ module tpu_top #(
 
         end
 
-
-        // ----------------------------------------------------
         // LOAD ORIGINAL OUTPUT WEIGHTS
-        // ----------------------------------------------------
 
         $readmemh(
             OUTPUT_WEIGHTS_FILE,
             output_weight_source
         );
 
-
-        // ----------------------------------------------------
         // DISTRIBUTE OUTPUT WEIGHTS INTO EIGHT BANKS
-        // ----------------------------------------------------
-
-        // Original flat address:
-        //
-        // class * 128 + feature
-        //
-        // Bank selection:
-        //
-        // class % 8
-        //
-        // Local bank address:
-        //
-        // (class / 8) * 128 + feature
 
         for (neuron = 0; neuron < 32; neuron = neuron + 1) begin
 
@@ -520,17 +471,13 @@ module tpu_top #(
 
         end
 
-
-        // ----------------------------------------------------
         // LOAD OUTPUT LAYER PARAMETERS
-        // ----------------------------------------------------
 
         $readmemh(OUTPUT_BIASES_FILE, output_bias_memory);
 
         $readmemh(OUTPUT_MULTIPLIERS_FILE, output_multiplier_memory);
 
         $readmemh(OUTPUT_SHIFTS_FILE, output_shift_memory);
-
 
         $display("Hidden weight banking initialization complete.");
         $display("Output weight banking initialization complete.");
@@ -741,6 +688,140 @@ module tpu_top #(
             (state == IDLE)) begin
 
             input_memory[input_write_address] <= input_write_data;
+
+        end
+
+
+        // ----------------------------------------------------
+        // HIDDEN WEIGHT RUNTIME WRITE PORT
+        // ----------------------------------------------------
+        //
+        // One hidden weight can be updated per clock.
+        // Writes are accepted only while the TPU is IDLE.
+        //
+        // This protects inference from simultaneous weight
+        // modification.
+
+        if (hidden_weight_write_enable &&
+            (state == IDLE) &&
+            (hidden_weight_write_address < 14'd12544)) begin
+
+            case (hidden_weight_write_bank)
+
+                3'd0:
+                    hidden_weight_bank0[hidden_weight_write_address]
+                        <= hidden_weight_write_data;
+
+                3'd1:
+                    hidden_weight_bank1[hidden_weight_write_address]
+                        <= hidden_weight_write_data;
+
+                3'd2:
+                    hidden_weight_bank2[hidden_weight_write_address]
+                        <= hidden_weight_write_data;
+
+                3'd3:
+                    hidden_weight_bank3[hidden_weight_write_address]
+                        <= hidden_weight_write_data;
+
+                3'd4:
+                    hidden_weight_bank4[hidden_weight_write_address]
+                        <= hidden_weight_write_data;
+
+                3'd5:
+                    hidden_weight_bank5[hidden_weight_write_address]
+                        <= hidden_weight_write_data;
+
+                3'd6:
+                    hidden_weight_bank6[hidden_weight_write_address]
+                        <= hidden_weight_write_data;
+
+                3'd7:
+                    hidden_weight_bank7[hidden_weight_write_address]
+                        <= hidden_weight_write_data;
+
+                default: begin
+                end
+
+            endcase
+
+        end
+
+
+        // ----------------------------------------------------
+        // OUTPUT WEIGHT RUNTIME WRITE PORT
+        // ----------------------------------------------------
+
+        if (output_weight_write_enable &&
+            (state == IDLE) &&
+            (output_weight_write_address < 10'd512)) begin
+
+            case (output_weight_write_bank)
+
+                3'd0:
+                    output_weight_bank0[output_weight_write_address]
+                        <= output_weight_write_data;
+
+                3'd1:
+                    output_weight_bank1[output_weight_write_address]
+                        <= output_weight_write_data;
+
+                3'd2:
+                    output_weight_bank2[output_weight_write_address]
+                        <= output_weight_write_data;
+
+                3'd3:
+                    output_weight_bank3[output_weight_write_address]
+                        <= output_weight_write_data;
+
+                3'd4:
+                    output_weight_bank4[output_weight_write_address]
+                        <= output_weight_write_data;
+
+                3'd5:
+                    output_weight_bank5[output_weight_write_address]
+                        <= output_weight_write_data;
+
+                3'd6:
+                    output_weight_bank6[output_weight_write_address]
+                        <= output_weight_write_data;
+
+                3'd7:
+                    output_weight_bank7[output_weight_write_address]
+                        <= output_weight_write_data;
+
+                default: begin
+                end
+
+            endcase
+
+        end
+
+
+        // ----------------------------------------------------
+        // HIDDEN BIAS RUNTIME WRITE PORT
+        // ----------------------------------------------------
+
+        if (hidden_bias_write_enable &&
+            (state == IDLE) &&
+            (hidden_bias_write_address < 8'd128)) begin
+
+            hidden_bias_memory[hidden_bias_write_address]
+                <= hidden_bias_write_data;
+
+        end
+
+
+        // ----------------------------------------------------
+        // OUTPUT BIAS RUNTIME WRITE PORT
+        // ----------------------------------------------------
+
+        if (output_bias_write_enable &&
+            (state == IDLE) &&
+            (output_bias_write_address < 6'd32)) begin
+
+            output_bias_memory[output_bias_write_address]
+                <= output_bias_write_data;
 
         end
 
@@ -1039,27 +1120,11 @@ module tpu_top #(
 
         end
 
-        // Keep the counter cleared whenever the TPU is idle.
-        //
-        // This eliminates the dependency on the CPU's start
-        // signal when clearing the counter.
-        //
-        // When start is accepted, the current state is IDLE,
-        // so the counter remains zero on that clock edge.
-        //
-        // On the following clock edge, the state is
-        // START_HIDDEN and counting begins.
-
         else if (state == IDLE) begin
 
             inference_cycle_counter <= 32'd0;
 
         end
-
-        // Count every cycle while the TPU is executing.
-        //
-        // FINISHED is excluded so the final count is held
-        // stable while done is asserted.
 
         else if (state != FINISHED) begin
 
