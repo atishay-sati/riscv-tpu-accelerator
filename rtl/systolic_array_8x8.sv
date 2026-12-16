@@ -1,6 +1,25 @@
 
 `timescale 1ns / 1ps
 
+// ============================================================
+// Module: systolic_array_8x8
+//
+// Purpose:
+//   8x8 systolic matrix multiplication engine (64 PEs).
+//   Computes C = A * B across 22 streaming clock cycles.
+//
+// Sign Configuration:
+//   - matrix_a is always signed INT8.
+//   - matrix_b is unsigned INT8 when b_signed = 0 (default),
+//     or signed INT8 when b_signed = 1 (used during backprop
+//     transposed-weight error propagation W_o^T * delta_o).
+//
+// Stability Note:
+//   Input matrices matrix_a, matrix_b, and b_signed must remain
+//   stable from start until done is pulsed. After completion,
+//   matrix_c holds all 64 accumulated 32-bit results steady
+//   until the next start pulse clears the PE accumulators.
+// ============================================================
 module systolic_array_8x8 #(
     parameter DATA_WIDTH = 8,
     parameter ACC_WIDTH  = 32
@@ -8,6 +27,9 @@ module systolic_array_8x8 #(
     input logic clk,
     input logic reset,
     input logic start,
+
+    // Selects unsigned (0) vs signed (1) interpretation of matrix_b.
+    input logic b_signed = 1'b0,
 
     input logic signed [DATA_WIDTH-1:0] matrix_a [0:7][0:7],
     input logic [DATA_WIDTH-1:0] matrix_b [0:7][0:7],
@@ -25,20 +47,20 @@ module systolic_array_8x8 #(
 
     logic [1:0] state;
 
-    // 8x8 array connections
+    // 8x8 inter-PE systolic buses
     logic signed [DATA_WIDTH-1:0] a_bus [0:7][0:8];
     logic [DATA_WIDTH-1:0] b_bus [0:8][0:7];
 
     logic clear_acc;
 
-    // Counts the 22 cycles needed for an 8x8 systolic operation
+    // Counts the 22 cycles needed for an 8x8 systolic wave
     logic [4:0] cycle_count;
 
     integer r, c;
 
-    // Connect matrix inputs to the systolic array.
-    // Each row of A is delayed by its row index.
-    // Each column of B is delayed by its column index.
+    // Skew matrix inputs into the systolic wavefront:
+    //   - Row r of A is delayed by r cycles.
+    //   - Column c of B is delayed by c cycles.
     always_comb begin
         for (r = 0; r < 8; r = r + 1) begin
             a_bus[r][0] = '0;
@@ -55,7 +77,7 @@ module systolic_array_8x8 #(
         end
     end
 
-    // Instantiate the 64 processing elements.
+    // Instantiate the 64 processing elements (64 DSP48E1 slices).
     genvar row, col;
     generate
         for (row = 0; row < 8; row = row + 1) begin : ROW
@@ -69,6 +91,7 @@ module systolic_array_8x8 #(
                     .reset(reset),
                     .enable(state == RUN),
                     .clear_acc(clear_acc),
+                    .b_signed(b_signed),
 
                     .a_in(a_bus[row][col]),
                     .b_in(b_bus[row][col]),
@@ -110,7 +133,7 @@ module systolic_array_8x8 #(
 
                 CLEAR: begin
                     // PEs receive clear_acc for this clock edge.
-                    // Multiplication remains disabled.
+                    // Multiplication remains disabled until RUN.
                     clear_acc   <= 0;
                     cycle_count <= 0;
                     state       <= RUN;

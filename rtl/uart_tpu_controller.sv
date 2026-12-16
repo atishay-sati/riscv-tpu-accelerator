@@ -1,242 +1,177 @@
-
 `timescale 1ns / 1ps
 
+// ============================================================
+// Module: uart_tpu_controller
+//
+// Supported UART Packet Formats:
+//   1. 0xAA + 784 pixel bytes (Predict Mode):
+//        - Writes 784 pixels to CPU RAM [0..783]
+//        - Sets packet_mode = 2'd0 (Predict)
+//
+//   2. 0xBB + 1 param byte + 784 pixel bytes (Train Sample Mode):
+//        - Captures param byte into packet_param:
+//            bits [4:0] = target_class (0..31)
+//            bits [7:5] = lr_preset    (0..7)
+//        - Writes 784 pixels to CPU RAM [0..783]
+//        - Sets packet_mode = 2'd1 (Train)
+//
+//   3. 0xCC (1-byte command - Randomize All Weights / Scratch Init):
+//        - No pixel payload required
+//        - Sets packet_mode = 2'd2 (Random Init)
+//        - Immediately finalizes packet so CPU runs CONTROL = 0x04
+// ============================================================
 module uart_tpu_controller (
 
-    // ========================================================
-    // CLOCK AND RESET
-    // ========================================================
+    input  logic        clk,
+    input  logic        reset,
 
-    input logic clk,
-    input logic reset,
+    // UART receiver interface
+    input  logic [7:0]  rx_data,
+    input  logic        rx_data_valid,
+    input  logic        rx_framing_error,
 
-    // ========================================================
-    // UART RECEIVER INTERFACE
-    // ========================================================
-
-    input logic [7:0] rx_data,
-    input logic rx_data_valid,
-    input logic rx_framing_error,
-
-    // ========================================================
-    // CPU DATA MEMORY EXTERNAL WRITE INTERFACE
-    // ========================================================
-
-    output logic external_write_enable,
+    // CPU data memory external write interface
+    output logic        external_write_enable,
     output logic [31:0] external_write_address,
-    output logic [7:0] external_write_data,
+    output logic [7:0]  external_write_data,
 
-    // ========================================================
-    // PACKET HANDSHAKE
-    // ========================================================
+    // Packet handshake
+    input  logic        packet_ack,
 
-    // Asserted after the system has transmitted the prediction.
-    // Allows the controller to accept another image packet.
-    input logic packet_ack,
+    // Packet metadata exposed to CPU via TPU MMIO (0x1000041C)
+    output logic [1:0]  packet_mode,
+    output logic [7:0]  packet_param,
 
-    // ========================================================
-    // PACKET STATUS
-    // ========================================================
-
-    output logic packet_received,
-    output logic controller_busy,
-    output logic packet_error
+    // Packet status
+    output logic        packet_received,
+    output logic        controller_busy,
+    output logic        packet_error
 
 );
 
     // ========================================================
-    // PACKET CONFIGURATION
+    // PACKET HEADERS & CONSTANTS
     // ========================================================
 
-    localparam logic [7:0] PACKET_HEADER = 8'hAA;
+    localparam logic [7:0] HEADER_PREDICT   = 8'hAA;
+    localparam logic [7:0] HEADER_TRAIN     = 8'hBB;
+    localparam logic [7:0] HEADER_RAND_INIT = 8'hCC;
+
     localparam integer IMAGE_SIZE = 784;
 
-    // ========================================================
-    // CONTROLLER STATES
-    // ========================================================
-
-    typedef enum logic [1:0] {
-        IDLE,
-        RECEIVE_PIXELS,
-        FINALIZE_PACKET,
-        COMPLETE
+    typedef enum logic [2:0] {
+        IDLE            = 3'd0,
+        RECEIVE_PARAM   = 3'd1,
+        RECEIVE_PIXELS  = 3'd2,
+        FINALIZE_PACKET = 3'd3,
+        COMPLETE        = 3'd4
     } state_t;
 
     state_t state;
 
-    // ========================================================
-    // PIXEL COUNTER
-    // ========================================================
-
-    // Counts pixel addresses from 0 through 783.
     logic [9:0] pixel_count;
-
-    // ========================================================
-    // CONTROLLER FSM
-    // ========================================================
 
     always_ff @(posedge clk) begin
 
         if (reset) begin
-
-            // Reset the FSM.
-            state <= IDLE;
-
-            // Reset the pixel counter.
-            pixel_count <= 10'd0;
-
-            // Disable external memory writes.
-            external_write_enable <= 1'b0;
+            state                  <= IDLE;
+            pixel_count            <= 10'd0;
+            external_write_enable  <= 1'b0;
             external_write_address <= 32'd0;
-            external_write_data <= 8'd0;
+            external_write_data    <= 8'd0;
+            packet_mode            <= 2'd0;
+            packet_param           <= 8'd0;
+            packet_received        <= 1'b0;
+            packet_error           <= 1'b0;
+        end else begin
 
-            // Clear packet status.
-            packet_received <= 1'b0;
-            packet_error <= 1'b0;
-
-        end
-
-        else begin
-
-            // ------------------------------------------------
-            // DEFAULT OUTPUT VALUES
-            // ------------------------------------------------
-
-            // External writes are one-cycle pulses.
             external_write_enable <= 1'b0;
-
-            // Packet errors are one-cycle pulses.
-            packet_error <= 1'b0;
-
-            // ------------------------------------------------
-            // UART FRAMING ERROR HANDLING
-            // ------------------------------------------------
+            packet_error          <= 1'b0;
 
             if (rx_framing_error) begin
-
                 packet_error <= 1'b1;
 
-                // Abandon an incomplete packet.
-                if (state == RECEIVE_PIXELS) begin
-
-                    state <= IDLE;
+                if (state == RECEIVE_PARAM || state == RECEIVE_PIXELS) begin
+                    state       <= IDLE;
                     pixel_count <= 10'd0;
-
                 end
-
-            end
-
-            else begin
+            end else begin
 
                 case (state)
 
                     // ========================================
-                    // IDLE: WAIT FOR HEADER
+                    // IDLE: Wait for 0xAA, 0xBB, or 0xCC header
                     // ========================================
-
                     IDLE: begin
-
                         pixel_count <= 10'd0;
-
-                        if (rx_data_valid &&
-                            (rx_data == PACKET_HEADER)) begin
-
-                            state <= RECEIVE_PIXELS;
-
-                        end
-
-                    end
-
-
-                    // ========================================
-                    // RECEIVE_PIXELS: RECEIVE 784 BYTES
-                    // ========================================
-
-                    RECEIVE_PIXELS: begin
 
                         if (rx_data_valid) begin
+                            if (rx_data == HEADER_PREDICT) begin
+                                packet_mode  <= 2'd0;
+                                packet_param <= 8'd0;
+                                state        <= RECEIVE_PIXELS;
+                            end else if (rx_data == HEADER_TRAIN) begin
+                                packet_mode <= 2'd1;
+                                state       <= RECEIVE_PARAM;
+                            end else if (rx_data == HEADER_RAND_INIT) begin
+                                packet_mode  <= 2'd2;
+                                packet_param <= 8'd0;
+                                state        <= FINALIZE_PACKET;
+                            end
+                        end
+                    end
 
-                            // Write the received pixel into CPU RAM.
-                            external_write_enable <= 1'b1;
+                    // ========================================
+                    // RECEIVE_PARAM: Capture target/LR byte (0xBB)
+                    // ========================================
+                    RECEIVE_PARAM: begin
+                        if (rx_data_valid) begin
+                            packet_param <= rx_data;
+                            pixel_count  <= 10'd0;
+                            state        <= RECEIVE_PIXELS;
+                        end
+                    end
 
-                            // Pixel addresses are byte addresses.
-                            external_write_address <=
-                                {22'd0, pixel_count};
+                    // ========================================
+                    // RECEIVE_PIXELS: Write 784 image bytes
+                    // ========================================
+                    RECEIVE_PIXELS: begin
+                        if (rx_data_valid) begin
+                            external_write_enable  <= 1'b1;
+                            external_write_address <= {22'd0, pixel_count};
+                            external_write_data    <= rx_data;
 
-                            external_write_data <= rx_data;
-
-                            // Check for the final pixel.
                             if (pixel_count == IMAGE_SIZE - 1) begin
-
-                                // Allow the final registered write
-                                // to reach data_memory before
-                                // releasing the CPU from reset.
                                 state <= FINALIZE_PACKET;
-
-                            end
-
-                            else begin
-
+                            end else begin
                                 pixel_count <= pixel_count + 1'b1;
-
                             end
-
                         end
-
                     end
 
-
                     // ========================================
-                    // FINALIZE_PACKET
+                    // FINALIZE_PACKET: Allow final RAM write
                     // ========================================
-
                     FINALIZE_PACKET: begin
-
-                        // The final external write is sampled by
-                        // data_memory on this clock edge.
-
                         packet_received <= 1'b1;
-
-                        state <= COMPLETE;
-
+                        state           <= COMPLETE;
                     end
 
-
                     // ========================================
-                    // COMPLETE: WAIT FOR SYSTEM ACKNOWLEDGMENT
+                    // COMPLETE: Wait for CPU + UART TX ack
                     // ========================================
-
                     COMPLETE: begin
-
-                        // Keep packet_received HIGH while the CPU
-                        // processes the image and the UART sends
-                        // the prediction.
-
                         if (packet_ack) begin
-
-                            // The previous transaction is finished.
                             packet_received <= 1'b0;
-
-                            // Prepare to receive another image.
-                            pixel_count <= 10'd0;
-
-                            state <= IDLE;
-
+                            pixel_count     <= 10'd0;
+                            state           <= IDLE;
                         end
-
                     end
-
-
-                    // ========================================
-                    // DEFAULT STATE RECOVERY
-                    // ========================================
 
                     default: begin
-
-                        state <= IDLE;
-                        pixel_count <= 10'd0;
+                        state           <= IDLE;
+                        pixel_count     <= 10'd0;
                         packet_received <= 1'b0;
-
                     end
 
                 endcase
@@ -247,14 +182,8 @@ module uart_tpu_controller (
 
     end
 
-    // ========================================================
-    // STATUS OUTPUTS
-    // ========================================================
-
-    // Busy while receiving or finalizing the image.
-    // COMPLETE is not considered receiver-busy because the
-    // controller is waiting for the CPU and UART transaction.
     assign controller_busy =
+        (state == RECEIVE_PARAM) ||
         (state == RECEIVE_PIXELS) ||
         (state == FINALIZE_PACKET);
 

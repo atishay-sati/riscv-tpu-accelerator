@@ -164,8 +164,10 @@ puts "Destination: $dest_program_dir"
 # Create destination programs directory.
 file mkdir $dest_program_dir
 
-# Copy CPU instruction program.
-file copy -force $source_program_file $dest_program_dir
+# Copy CPU instruction program (plus any additional .mem programs such as train_program.mem).
+foreach prog_mem [glob -nocomplain -directory [file join $project_dir "programs"] *.mem] {
+    file copy -force $prog_mem $dest_program_dir
+}
 
 # Expected destination file.
 set dest_program_file [file join $dest_program_dir "program.mem"]

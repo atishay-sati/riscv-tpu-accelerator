@@ -5,25 +5,33 @@
 // Module: systolic_pe
 //
 // Purpose:
-//   Configurable processing element for a systolic array.
+//   Configurable processing element for the 8x8 systolic array,
+//   supporting both forward inference and backpropagation.
 //
-// Arithmetic:
-//   A = signed weight
-//   B = unsigned activation
-//   Product = signed weight * unsigned activation
-//   Accumulator = signed running sum
+// Operating Modes (selected by b_signed):
+//   b_signed = 1'b0 (Default - Inference & Outer Products):
+//     A = signed INT8   (-128 to +127)
+//     B = unsigned INT8 (   0 to  255)
+//     Product = signed A * unsigned B
+//
+//   b_signed = 1'b1 (Backprop Transposed Weight Multiply):
+//     A = signed INT8   (-128 to +127)
+//     B = signed INT8   (-128 to +127)
+//     Product = signed A * signed B
 //
 // Parameters:
-//   DATA_WIDTH = Width of weights and activations.
-//   ACC_WIDTH  = Width of the accumulator.
+//   DATA_WIDTH = Width of operands A and B (8 bits).
+//   ACC_WIDTH  = Width of the running accumulator (32 bits).
 //
 // Data movement:
-//   A moves horizontally.
-//   B moves vertically.
+//   A moves horizontally (left to right).
+//   B moves vertically   (top to bottom).
 //
-// DSP INFERENCE:
-//   The use_dsp attribute encourages Vivado to implement
-//   the multiplication using a DSP48E1 slice instead of LUTs.
+// Resource Note (DSP48E1):
+//   A Xilinx DSP48E1 slice natively contains a signed 25x18
+//   multiplier. Extending 8-bit B to 9-bit signed (with either
+//   0 or b_in[7] as the sign bit) reuses the exact same DSP48E1
+//   slice for both unsigned and signed B operands (0 extra DSPs).
 // ============================================================
 module systolic_pe #(
 
@@ -39,30 +47,36 @@ module systolic_pe #(
     input logic clk,
     input logic reset,
     input logic enable,
-    input logic clear_acc,
+    input logic clear_acc = 1'b0,
+
+    // Selects whether b_in is interpreted as unsigned (0) or
+    // two's-complement signed (1). Defaults to 0 so existing
+    // inference modules and testbenches behave identically.
+    input logic b_signed = 1'b0,
 
     // --------------------------------------------------------
     // Data inputs
     // --------------------------------------------------------
 
     input logic signed [DATA_WIDTH-1:0] a_in,
-    // Signed weight input.
+    // Signed INT8 input (weight or error gradient).
 
     input logic [DATA_WIDTH-1:0] b_in,
-    // Unsigned activation input.
+    // 8-bit input (unsigned activation when b_signed=0,
+    // or signed error gradient when b_signed=1).
 
     // --------------------------------------------------------
     // Data outputs
     // --------------------------------------------------------
 
     output logic signed [DATA_WIDTH-1:0] a_out,
-    // Forwarded signed weight.
+    // Forwarded A operand to the right neighbor PE.
 
     output logic [DATA_WIDTH-1:0] b_out,
-    // Forwarded unsigned activation.
+    // Forwarded B operand to the bottom neighbor PE.
 
     output logic signed [ACC_WIDTH-1:0] acc_out
-    // Current accumulated result.
+    // Current 32-bit signed accumulated sum.
 
 );
 
@@ -70,29 +84,28 @@ module systolic_pe #(
     // 1. Internal signals
     // ========================================================
 
-    // Extend the unsigned activation by one bit.
-    // This allows the unsigned value to be represented
-    // correctly as a positive signed number.
+    // 9-bit signed representation of b_in:
+    //   - When b_signed = 0: {1'b0, b_in}       ->    0 to +255
+    //   - When b_signed = 1: {b_in[MSB], b_in}  -> -128 to +127
 
     logic signed [DATA_WIDTH:0] activation_extended;
 
     // Full multiplication result.
-    // A signed DATA_WIDTH-bit weight multiplied by a
-    // signed (DATA_WIDTH+1)-bit activation requires
-    // 2*DATA_WIDTH+1 result bits.
-
+    // Signed 8-bit * signed 9-bit fits without overflow in a
+    // signed 17-bit product (-32,640 to +32,385).
+    //
     // IMPORTANT:
     // Encourage Vivado to map this multiplication into
-    // a DSP48E1 slice rather than LUT logic.
+    // a single DSP48E1 slice rather than LUT logic.
 
     (* use_dsp = "yes" *)
     logic signed [(2*DATA_WIDTH):0] product;
 
-    // Extend the multiplication result to accumulator width.
+    // Sign-extended multiplication result matching ACC_WIDTH.
 
     logic signed [ACC_WIDTH-1:0] product_extended;
 
-    // Internal running accumulator.
+    // Internal running accumulator register.
 
     logic signed [ACC_WIDTH-1:0] accumulator;
 
@@ -101,28 +114,25 @@ module systolic_pe #(
     // 2. Combinational arithmetic
     // ========================================================
 
-    // Convert the unsigned activation into a positive
-    // signed number without changing its numerical value.
+    // Extend b_in by 1 bit according to the selected sign mode.
 
     assign activation_extended = {
-        1'b0,
+        (b_signed ? b_in[DATA_WIDTH-1] : 1'b0),
         b_in
     };
 
-    // Signed weight multiplied by unsigned activation.
-    // Both operands are interpreted as signed here.
+    // Signed multiplication mapped into the PE's DSP48E1 slice.
 
     assign product = a_in * activation_extended;
 
-    // Sign-extend the product before accumulation.
-    // This preserves negative multiplication results.
+    // Sign-extend the 17-bit product to 32 bits before adding.
 
     assign product_extended = {
         {(ACC_WIDTH-(2*DATA_WIDTH+1)){product[(2*DATA_WIDTH)]}},
         product
     };
 
-    // Expose the internal accumulator.
+    // Expose the internal accumulator continuously.
 
     assign acc_out = accumulator;
 
@@ -139,7 +149,7 @@ module systolic_pe #(
 
             accumulator <= '0;
 
-            // Clear forwarded data.
+            // Clear forwarded systolic data.
 
             a_out <= '0;
             b_out <= '0;
@@ -149,7 +159,7 @@ module systolic_pe #(
         else begin
 
             // ------------------------------------------------
-            // Clear accumulator
+            // Clear accumulator before a new tile run
             // ------------------------------------------------
 
             if (clear_acc) begin
@@ -159,7 +169,7 @@ module systolic_pe #(
             end
 
             // ------------------------------------------------
-            // Multiply and accumulate
+            // Multiply and accumulate during systolic streaming
             // ------------------------------------------------
 
             else if (enable) begin
@@ -170,7 +180,7 @@ module systolic_pe #(
             end
 
             // ------------------------------------------------
-            // Forward data through the systolic array
+            // Forward operands to neighbor PEs
             // ------------------------------------------------
 
             if (enable) begin

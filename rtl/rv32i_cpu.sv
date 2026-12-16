@@ -102,6 +102,12 @@ module rv32i_cpu #(
     input logic [31:0] external_write_address,
     input logic [7:0]  external_write_data,
 
+    // Optional UART packet metadata & persistent TPU reset override
+    input logic [1:0]  uart_packet_mode          = 2'd0,
+    input logic [7:0]  uart_packet_param         = 8'd0,
+    input logic        tpu_reset_override_enable = 1'b0,
+    input logic        tpu_reset_override        = 1'b0,
+
     //========================================================
     // DEBUG OUTPUTS
     //========================================================
@@ -245,6 +251,31 @@ module rv32i_cpu #(
     logic [4:0] tpu_predicted_class_internal;
 
     logic [31:0] tpu_inference_cycles_internal;
+
+    // Training MMIO <-> TPU interconnect wires
+    logic               tpu_train_start;
+    logic               tpu_init_random_start;
+    logic [4:0]         tpu_train_target_class;
+    logic               tpu_train_use_cpu_delta;
+    logic               tpu_train_round_mode;
+    logic [4:0]         tpu_train_out_lr_shift;
+    logic [4:0]         tpu_train_hid_lr_shift;
+    logic [4:0]         tpu_train_err_shift;
+
+    logic               tpu_cpu_delta_write_enable;
+    logic [4:0]         tpu_cpu_delta_write_address;
+    logic signed [7:0]  tpu_cpu_delta_write_data;
+
+    logic [4:0]         tpu_score_read_address;
+    logic signed [7:0]  tpu_score_read_data;
+
+    logic               tpu_train_busy_internal;
+    logic               tpu_train_done_internal;
+    logic [31:0]        tpu_train_cycles_internal;
+
+    logic               effective_tpu_reset;
+    assign effective_tpu_reset =
+        tpu_reset_override_enable ? tpu_reset_override : reset;
 
 
     //========================================================
@@ -469,7 +500,30 @@ module rv32i_cpu #(
         .tpu_busy                  (tpu_busy_internal),
         .tpu_done                  (tpu_done_internal),
         .tpu_predicted_class       (tpu_predicted_class_internal),
-        .tpu_inference_cycles      (tpu_inference_cycles_internal)
+        .tpu_inference_cycles      (tpu_inference_cycles_internal),
+
+        .tpu_train_start           (tpu_train_start),
+        .tpu_init_random_start     (tpu_init_random_start),
+        .tpu_train_target_class    (tpu_train_target_class),
+        .tpu_train_use_cpu_delta   (tpu_train_use_cpu_delta),
+        .tpu_train_round_mode      (tpu_train_round_mode),
+        .tpu_train_out_lr_shift    (tpu_train_out_lr_shift),
+        .tpu_train_hid_lr_shift    (tpu_train_hid_lr_shift),
+        .tpu_train_err_shift       (tpu_train_err_shift),
+
+        .tpu_cpu_delta_write_enable (tpu_cpu_delta_write_enable),
+        .tpu_cpu_delta_write_address(tpu_cpu_delta_write_address),
+        .tpu_cpu_delta_write_data   (tpu_cpu_delta_write_data),
+
+        .tpu_score_read_address    (tpu_score_read_address),
+        .tpu_score_read_data       (tpu_score_read_data),
+
+        .tpu_train_busy            (tpu_train_busy_internal),
+        .tpu_train_done            (tpu_train_done_internal),
+        .tpu_train_cycles          (tpu_train_cycles_internal),
+
+        .uart_packet_mode          (uart_packet_mode),
+        .uart_packet_param         (uart_packet_param)
 
     );
 
@@ -501,7 +555,7 @@ module rv32i_cpu #(
     ) tpu_accelerator (
 
         .clk                   (clk),
-        .reset                 (reset),
+        .reset                 (effective_tpu_reset),
 
         .start                 (tpu_start),
 
@@ -527,6 +581,27 @@ module rv32i_cpu #(
         .output_bias_write_enable    (1'b0),
         .output_bias_write_address  (5'd0),
         .output_bias_write_data     (32'sd0),
+
+        // Hardware backpropagation & CPU training interface
+        .train_start               (tpu_train_start),
+        .init_random_start         (tpu_init_random_start),
+        .train_target_class        (tpu_train_target_class),
+        .train_use_cpu_delta       (tpu_train_use_cpu_delta),
+        .train_round_mode          (tpu_train_round_mode),
+        .train_out_lr_shift        (tpu_train_out_lr_shift),
+        .train_hid_lr_shift        (tpu_train_hid_lr_shift),
+        .train_err_shift           (tpu_train_err_shift),
+
+        .cpu_delta_write_enable    (tpu_cpu_delta_write_enable),
+        .cpu_delta_write_address   (tpu_cpu_delta_write_address),
+        .cpu_delta_write_data      (tpu_cpu_delta_write_data),
+
+        .cpu_score_read_address    (tpu_score_read_address),
+        .cpu_score_read_data       (tpu_score_read_data),
+
+        .train_busy                (tpu_train_busy_internal),
+        .train_done                (tpu_train_done_internal),
+        .train_cycles              (tpu_train_cycles_internal),
 
         .predicted_class       (tpu_predicted_class_internal),
 

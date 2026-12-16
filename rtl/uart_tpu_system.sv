@@ -156,6 +156,10 @@ module uart_tpu_system #(
     // This allows the packet controller to return to IDLE.
     logic packet_ack;
 
+    // Packet command metadata (mode & target/LR byte).
+    logic [1:0] packet_mode;
+    logic [7:0] packet_param;
+
 
     //========================================================
     // 3. CPU CONTROL AND DEBUG SIGNALS
@@ -335,6 +339,10 @@ module uart_tpu_system #(
         // Packet acknowledgment handshake.
         .packet_ack(packet_ack),
 
+        // Packet metadata for CPU firmware.
+        .packet_mode(packet_mode),
+        .packet_param(packet_param),
+
         // Packet completion.
         .packet_received(packet_received),
 
@@ -405,6 +413,12 @@ module uart_tpu_system #(
         .external_write_enable(external_write_enable),
         .external_write_address(external_write_address),
         .external_write_data(external_write_data),
+
+        // Pass UART packet mode/param and keep TPU state persistent across packets!
+        .uart_packet_mode(packet_mode),
+        .uart_packet_param(packet_param),
+        .tpu_reset_override_enable(1'b1),
+        .tpu_reset_override(reset),
 
         // CPU debug signals.
         .pc(cpu_pc),

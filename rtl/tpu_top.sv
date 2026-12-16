@@ -83,6 +83,34 @@ module tpu_top #(
     input logic [4:0] output_bias_write_address,
     input logic signed [31:0] output_bias_write_data,
 
+    // ========================================================
+    // HARDWARE BACKPROPAGATION & TRAINING CONTROL INTERFACE
+    // (All inputs carry safe defaults so existing inference
+    //  hierarchy and testbenches require zero changes.)
+    // ========================================================
+
+    input logic               train_start            = 1'b0,
+    input logic               init_random_start      = 1'b0,
+    input logic [4:0]         train_target_class     = 5'd0,
+    input logic               train_use_cpu_delta    = 1'b0,
+    input logic               train_round_mode       = 1'b0,
+    input logic [4:0]         train_out_lr_shift     = 5'd12,
+    input logic [4:0]         train_hid_lr_shift     = 5'd12,
+    input logic [4:0]         train_err_shift        = 5'd7,
+
+    // Optional CPU access to output_scores[0:31] & delta_o[0:31]
+    input logic               cpu_delta_write_enable  = 1'b0,
+    input logic [4:0]         cpu_delta_write_address = 5'd0,
+    input logic signed [7:0]  cpu_delta_write_data    = 8'sd0,
+
+    input logic [4:0]         cpu_score_read_address  = 5'd0,
+    output logic signed [7:0] cpu_score_read_data,
+
+    // Training status & cycle count
+    output logic              train_busy,
+    output logic              train_done,
+    output logic [31:0]       train_cycles,
+
     // Final predicted class.
     output logic [4:0] predicted_class,
 
@@ -145,6 +173,12 @@ module tpu_top #(
     logic shared_tile_done;
     logic shared_tile_busy;
 
+    logic shared_tile_b_signed;
+    logic shared_tile_outer_product_mode;
+
+    logic signed [ACC_WIDTH-1:0]
+        shared_outer_products [0:7][0:7];
+
     logic signed [DATA_WIDTH-1:0]
         hidden_weight_tile [0:7][0:7];
 
@@ -165,6 +199,93 @@ module tpu_top #(
 
     logic signed [ACC_WIDTH+2:0]
         shared_partial_sums [0:7];
+
+
+    // ========================================================
+    // TRAINING CONTROLLER INTERNAL SIGNALS & MUX WIRES
+    // ========================================================
+
+    logic [4:0]               tr_score_read_address;
+    logic signed [7:0]        tr_score_read_data;
+
+    logic                     tr_hidden_act_read_enable;
+    logic [ADDR_WIDTH-1:0]    tr_hidden_act_read_address;
+
+    logic                     tr_input_act_read_enable;
+    logic [ADDR_WIDTH-1:0]    tr_input_act_read_address;
+
+    logic [7:0]               tr_output_weight_read_enable;
+    logic [ADDR_WIDTH-1:0]    tr_output_weight_read_address;
+
+    logic [7:0]               tr_hidden_weight_read_enable;
+    logic [ADDR_WIDTH-1:0]    tr_hidden_weight_read_address;
+
+    logic                     tr_output_bias_read_enable;
+    logic [ADDR_WIDTH-1:0]    tr_output_bias_read_address;
+
+    logic                     tr_hidden_bias_read_enable;
+    logic [ADDR_WIDTH-1:0]    tr_hidden_bias_read_address;
+
+    logic                     tr_tile_start;
+    logic                     tr_tile_b_signed;
+    logic                     tr_tile_outer_product_mode;
+    logic signed [7:0]        tr_tile_weight [0:7][0:7];
+    logic [7:0]               tr_tile_activation [0:7];
+
+    logic                     tr_hidden_weight_write_enable;
+    logic [2:0]               tr_hidden_weight_write_bank;
+    logic [13:0]              tr_hidden_weight_write_address;
+    logic signed [7:0]        tr_hidden_weight_write_data;
+
+    logic                     tr_output_weight_write_enable;
+    logic [2:0]               tr_output_weight_write_bank;
+    logic [8:0]               tr_output_weight_write_address;
+    logic signed [7:0]        tr_output_weight_write_data;
+
+    logic                     tr_hidden_bias_write_enable;
+    logic [6:0]               tr_hidden_bias_write_address;
+    logic signed [31:0]       tr_hidden_bias_write_data;
+
+    logic                     tr_output_bias_write_enable;
+    logic [4:0]               tr_output_bias_write_address;
+    logic signed [31:0]       tr_output_bias_write_data;
+
+    // Set high once init_random_start runs so all 128 hidden and
+    // 32 output neurons use uniform, non-dead fixed-point scales
+    // during from-scratch training (remains 0 for pre-trained model).
+    logic                     scratch_mode_active;
+
+    // Effective muxed single-port memory controls (preserves exact BRAM inference)
+    logic [7:0]               eff_hidden_weight_read_enable;
+    logic [ADDR_WIDTH-1:0]    eff_hidden_weight_read_address;
+    logic [7:0]               eff_output_weight_read_enable;
+    logic [ADDR_WIDTH-1:0]    eff_output_weight_read_address;
+    logic                     eff_input_act_read_enable;
+    logic [ADDR_WIDTH-1:0]    eff_input_act_read_address;
+    logic                     eff_hidden_act_read_enable;
+    logic [ADDR_WIDTH-1:0]    eff_hidden_act_read_address;
+    logic                     eff_hidden_bias_read_enable;
+    logic [ADDR_WIDTH-1:0]    eff_hidden_bias_read_address;
+    logic                     eff_output_bias_read_enable;
+    logic [ADDR_WIDTH-1:0]    eff_output_bias_read_address;
+
+    logic                     eff_hidden_weight_write_enable;
+    logic [2:0]               eff_hidden_weight_write_bank;
+    logic [13:0]              eff_hidden_weight_write_address;
+    logic signed [7:0]        eff_hidden_weight_write_data;
+
+    logic                     eff_output_weight_write_enable;
+    logic [2:0]               eff_output_weight_write_bank;
+    logic [8:0]               eff_output_weight_write_address;
+    logic signed [7:0]        eff_output_weight_write_data;
+
+    logic                     eff_hidden_bias_write_enable;
+    logic [6:0]               eff_hidden_bias_write_address;
+    logic signed [31:0]       eff_hidden_bias_write_data;
+
+    logic                     eff_output_bias_write_enable;
+    logic [4:0]               eff_output_bias_write_address;
+    logic signed [31:0]       eff_output_bias_write_data;
 
 
     // ========================================================
@@ -505,26 +626,167 @@ module tpu_top #(
     // ========================================================
 
     assign shared_tile_start =
-        hidden_tile_start | output_tile_start;
+        train_busy ? tr_tile_start : (hidden_tile_start | output_tile_start);
+
+    assign shared_tile_b_signed =
+        train_busy ? tr_tile_b_signed : 1'b0;
+
+    assign shared_tile_outer_product_mode =
+        train_busy ? tr_tile_outer_product_mode : 1'b0;
 
 
     always_comb begin
 
-        // Default to hidden-layer tile data.
-        shared_weight_tile = hidden_weight_tile;
+        if (train_busy) begin
 
-        shared_activation_tile = hidden_activation_tile;
+            shared_weight_tile     = tr_tile_weight;
+            shared_activation_tile = tr_tile_activation;
 
-        // Select output-layer data during output inference.
-        if (state == START_OUTPUT || state == WAIT_OUTPUT) begin
+        end else if (state == START_OUTPUT || state == WAIT_OUTPUT) begin
 
-            shared_weight_tile = output_weight_tile;
-
+            shared_weight_tile     = output_weight_tile;
             shared_activation_tile = output_activation_tile;
+
+        end else begin
+
+            shared_weight_tile     = hidden_weight_tile;
+            shared_activation_tile = hidden_activation_tile;
 
         end
 
     end
+
+
+    // ========================================================
+    // SINGLE-PORT MEMORY MUXES (INFERENCE VS TRAINING)
+    // ========================================================
+
+    assign eff_hidden_weight_read_enable  = train_busy ? tr_hidden_weight_read_enable  : hidden_weight_bank_read_enable;
+    assign eff_hidden_weight_read_address = train_busy ? tr_hidden_weight_read_address : hidden_weight_bank_address;
+
+    assign eff_output_weight_read_enable  = train_busy ? tr_output_weight_read_enable  : output_weight_bank_read_enable;
+    assign eff_output_weight_read_address = train_busy ? tr_output_weight_read_address : output_weight_bank_address;
+
+    assign eff_input_act_read_enable      = train_busy ? tr_input_act_read_enable      : hidden_activation_read_enable;
+    assign eff_input_act_read_address     = train_busy ? tr_input_act_read_address     : hidden_activation_address;
+
+    assign eff_hidden_act_read_enable     = train_busy ? tr_hidden_act_read_enable     : output_activation_read_enable;
+    assign eff_hidden_act_read_address    = train_busy ? tr_hidden_act_read_address    : output_activation_address;
+
+    assign eff_hidden_bias_read_enable    = train_busy ? tr_hidden_bias_read_enable    : hidden_bias_read_enable;
+    assign eff_hidden_bias_read_address   = train_busy ? tr_hidden_bias_read_address   : hidden_bias_address;
+
+    assign eff_output_bias_read_enable    = train_busy ? tr_output_bias_read_enable    : output_bias_read_enable;
+    assign eff_output_bias_read_address   = train_busy ? tr_output_bias_read_address   : output_bias_address;
+
+    assign eff_hidden_weight_write_enable  = train_busy ? tr_hidden_weight_write_enable  : hidden_weight_write_enable;
+    assign eff_hidden_weight_write_bank    = train_busy ? tr_hidden_weight_write_bank    : hidden_weight_write_bank;
+    assign eff_hidden_weight_write_address = train_busy ? tr_hidden_weight_write_address : hidden_weight_write_address;
+    assign eff_hidden_weight_write_data    = train_busy ? tr_hidden_weight_write_data    : hidden_weight_write_data;
+
+    assign eff_output_weight_write_enable  = train_busy ? tr_output_weight_write_enable  : output_weight_write_enable;
+    assign eff_output_weight_write_bank    = train_busy ? tr_output_weight_write_bank    : output_weight_write_bank;
+    assign eff_output_weight_write_address = train_busy ? tr_output_weight_write_address : output_weight_write_address;
+    assign eff_output_weight_write_data    = train_busy ? tr_output_weight_write_data    : output_weight_write_data;
+
+    assign eff_hidden_bias_write_enable    = train_busy ? tr_hidden_bias_write_enable    : hidden_bias_write_enable;
+    assign eff_hidden_bias_write_address   = train_busy ? tr_hidden_bias_write_address   : hidden_bias_write_address;
+    assign eff_hidden_bias_write_data      = train_busy ? tr_hidden_bias_write_data      : hidden_bias_write_data;
+
+    assign eff_output_bias_write_enable    = train_busy ? tr_output_bias_write_enable    : output_bias_write_enable;
+    assign eff_output_bias_write_address   = train_busy ? tr_output_bias_write_address   : output_bias_write_address;
+    assign eff_output_bias_write_data      = train_busy ? tr_output_bias_write_data      : output_bias_write_data;
+
+    assign cpu_score_read_data = output_scores[cpu_score_read_address];
+
+
+    // ========================================================
+    // HARDWARE BACKPROPAGATION & TRAINING CONTROLLER
+    // ========================================================
+
+    tpu_training_controller #(
+        .DATA_WIDTH(DATA_WIDTH),
+        .ACC_WIDTH(ACC_WIDTH),
+        .ADDR_WIDTH(ADDR_WIDTH)
+    ) training_controller (
+        .clk(clk),
+        .reset(reset),
+
+        .start(train_start && (state == IDLE) && !train_busy),
+        .init_random_start(init_random_start && (state == IDLE) && !train_busy),
+        .target_class(train_target_class),
+        .use_cpu_delta(train_use_cpu_delta),
+        .round_mode(train_round_mode),
+        .out_lr_shift(train_out_lr_shift),
+        .hid_lr_shift(train_hid_lr_shift),
+        .err_shift(train_err_shift),
+
+        .cpu_delta_write_enable(cpu_delta_write_enable),
+        .cpu_delta_write_address(cpu_delta_write_address),
+        .cpu_delta_write_data(cpu_delta_write_data),
+
+        .debug_error_read_address(7'd0),
+        .debug_output_error_data(),
+        .debug_hidden_error_data(),
+
+        .busy(train_busy),
+        .done(train_done),
+        .train_cycles(train_cycles),
+
+        .score_read_address(tr_score_read_address),
+        .score_read_data(tr_score_read_data),
+
+        .hidden_act_read_enable(tr_hidden_act_read_enable),
+        .hidden_act_read_address(tr_hidden_act_read_address),
+        .hidden_act_read_data(output_activation_data),
+
+        .input_act_read_enable(tr_input_act_read_enable),
+        .input_act_read_address(tr_input_act_read_address),
+        .input_act_read_data(hidden_activation_data),
+
+        .output_weight_read_enable(tr_output_weight_read_enable),
+        .output_weight_read_address(tr_output_weight_read_address),
+        .output_weight_read_data(output_weight_bank_data),
+
+        .hidden_weight_read_enable(tr_hidden_weight_read_enable),
+        .hidden_weight_read_address(tr_hidden_weight_read_address),
+        .hidden_weight_read_data(hidden_weight_bank_data),
+
+        .output_bias_read_enable(tr_output_bias_read_enable),
+        .output_bias_read_address(tr_output_bias_read_address),
+        .output_bias_read_data(output_bias_data),
+
+        .hidden_bias_read_enable(tr_hidden_bias_read_enable),
+        .hidden_bias_read_address(tr_hidden_bias_read_address),
+        .hidden_bias_read_data(hidden_bias_data),
+
+        .tile_start(tr_tile_start),
+        .tile_b_signed(tr_tile_b_signed),
+        .tile_outer_product_mode(tr_tile_outer_product_mode),
+        .tile_weight(tr_tile_weight),
+        .tile_activation(tr_tile_activation),
+        .tile_partial_sums(shared_partial_sums),
+        .tile_outer_products(shared_outer_products),
+        .tile_done(shared_tile_done),
+
+        .hidden_weight_write_enable(tr_hidden_weight_write_enable),
+        .hidden_weight_write_bank(tr_hidden_weight_write_bank),
+        .hidden_weight_write_address(tr_hidden_weight_write_address),
+        .hidden_weight_write_data(tr_hidden_weight_write_data),
+
+        .output_weight_write_enable(tr_output_weight_write_enable),
+        .output_weight_write_bank(tr_output_weight_write_bank),
+        .output_weight_write_address(tr_output_weight_write_address),
+        .output_weight_write_data(tr_output_weight_write_data),
+
+        .hidden_bias_write_enable(tr_hidden_bias_write_enable),
+        .hidden_bias_write_address(tr_hidden_bias_write_address),
+        .hidden_bias_write_data(tr_hidden_bias_write_data),
+
+        .output_bias_write_enable(tr_output_bias_write_enable),
+        .output_bias_write_address(tr_output_bias_write_address),
+        .output_bias_write_data(tr_output_bias_write_data)
+    );
 
 
     // ========================================================
@@ -540,10 +802,14 @@ module tpu_top #(
         .reset(reset),
         .start(shared_tile_start),
 
+        .b_signed(shared_tile_b_signed),
+        .outer_product_mode(shared_tile_outer_product_mode),
+
         .weight_tile(shared_weight_tile),
         .activation_tile(shared_activation_tile),
 
         .partial_sums(shared_partial_sums),
+        .outer_products(shared_outer_products),
 
         .done(shared_tile_done),
         .busy(shared_tile_busy)
@@ -685,7 +951,8 @@ module tpu_top #(
 
         if (input_write_enable &&
             (input_write_address < INPUT_FEATURES) &&
-            (state == IDLE)) begin
+            (state == IDLE) &&
+            !train_busy) begin
 
             input_memory[input_write_address] <= input_write_data;
 
@@ -697,48 +964,45 @@ module tpu_top #(
         // ----------------------------------------------------
         //
         // One hidden weight can be updated per clock.
-        // Writes are accepted only while the TPU is IDLE.
-        //
-        // This protects inference from simultaneous weight
-        // modification.
+        // Writes are accepted only while the inference FSM is IDLE.
 
-        if (hidden_weight_write_enable &&
+        if (eff_hidden_weight_write_enable &&
             (state == IDLE) &&
-            (hidden_weight_write_address < 14'd12544)) begin
+            (eff_hidden_weight_write_address < 14'd12544)) begin
 
-            case (hidden_weight_write_bank)
+            case (eff_hidden_weight_write_bank)
 
                 3'd0:
-                    hidden_weight_bank0[hidden_weight_write_address]
-                        <= hidden_weight_write_data;
+                    hidden_weight_bank0[eff_hidden_weight_write_address]
+                        <= eff_hidden_weight_write_data;
 
                 3'd1:
-                    hidden_weight_bank1[hidden_weight_write_address]
-                        <= hidden_weight_write_data;
+                    hidden_weight_bank1[eff_hidden_weight_write_address]
+                        <= eff_hidden_weight_write_data;
 
                 3'd2:
-                    hidden_weight_bank2[hidden_weight_write_address]
-                        <= hidden_weight_write_data;
+                    hidden_weight_bank2[eff_hidden_weight_write_address]
+                        <= eff_hidden_weight_write_data;
 
                 3'd3:
-                    hidden_weight_bank3[hidden_weight_write_address]
-                        <= hidden_weight_write_data;
+                    hidden_weight_bank3[eff_hidden_weight_write_address]
+                        <= eff_hidden_weight_write_data;
 
                 3'd4:
-                    hidden_weight_bank4[hidden_weight_write_address]
-                        <= hidden_weight_write_data;
+                    hidden_weight_bank4[eff_hidden_weight_write_address]
+                        <= eff_hidden_weight_write_data;
 
                 3'd5:
-                    hidden_weight_bank5[hidden_weight_write_address]
-                        <= hidden_weight_write_data;
+                    hidden_weight_bank5[eff_hidden_weight_write_address]
+                        <= eff_hidden_weight_write_data;
 
                 3'd6:
-                    hidden_weight_bank6[hidden_weight_write_address]
-                        <= hidden_weight_write_data;
+                    hidden_weight_bank6[eff_hidden_weight_write_address]
+                        <= eff_hidden_weight_write_data;
 
                 3'd7:
-                    hidden_weight_bank7[hidden_weight_write_address]
-                        <= hidden_weight_write_data;
+                    hidden_weight_bank7[eff_hidden_weight_write_address]
+                        <= eff_hidden_weight_write_data;
 
                 default: begin
                 end
@@ -752,43 +1016,43 @@ module tpu_top #(
         // OUTPUT WEIGHT RUNTIME WRITE PORT
         // ----------------------------------------------------
 
-        if (output_weight_write_enable &&
+        if (eff_output_weight_write_enable &&
             (state == IDLE) &&
-            (output_weight_write_address < 10'd512)) begin
+            (eff_output_weight_write_address < 10'd512)) begin
 
-            case (output_weight_write_bank)
+            case (eff_output_weight_write_bank)
 
                 3'd0:
-                    output_weight_bank0[output_weight_write_address]
-                        <= output_weight_write_data;
+                    output_weight_bank0[eff_output_weight_write_address]
+                        <= eff_output_weight_write_data;
 
                 3'd1:
-                    output_weight_bank1[output_weight_write_address]
-                        <= output_weight_write_data;
+                    output_weight_bank1[eff_output_weight_write_address]
+                        <= eff_output_weight_write_data;
 
                 3'd2:
-                    output_weight_bank2[output_weight_write_address]
-                        <= output_weight_write_data;
+                    output_weight_bank2[eff_output_weight_write_address]
+                        <= eff_output_weight_write_data;
 
                 3'd3:
-                    output_weight_bank3[output_weight_write_address]
-                        <= output_weight_write_data;
+                    output_weight_bank3[eff_output_weight_write_address]
+                        <= eff_output_weight_write_data;
 
                 3'd4:
-                    output_weight_bank4[output_weight_write_address]
-                        <= output_weight_write_data;
+                    output_weight_bank4[eff_output_weight_write_address]
+                        <= eff_output_weight_write_data;
 
                 3'd5:
-                    output_weight_bank5[output_weight_write_address]
-                        <= output_weight_write_data;
+                    output_weight_bank5[eff_output_weight_write_address]
+                        <= eff_output_weight_write_data;
 
                 3'd6:
-                    output_weight_bank6[output_weight_write_address]
-                        <= output_weight_write_data;
+                    output_weight_bank6[eff_output_weight_write_address]
+                        <= eff_output_weight_write_data;
 
                 3'd7:
-                    output_weight_bank7[output_weight_write_address]
-                        <= output_weight_write_data;
+                    output_weight_bank7[eff_output_weight_write_address]
+                        <= eff_output_weight_write_data;
 
                 default: begin
                 end
@@ -802,12 +1066,12 @@ module tpu_top #(
         // HIDDEN BIAS RUNTIME WRITE PORT
         // ----------------------------------------------------
 
-        if (hidden_bias_write_enable &&
+        if (eff_hidden_bias_write_enable &&
             (state == IDLE) &&
-            (hidden_bias_write_address < 8'd128)) begin
+            (eff_hidden_bias_write_address < 8'd128)) begin
 
-            hidden_bias_memory[hidden_bias_write_address]
-                <= hidden_bias_write_data;
+            hidden_bias_memory[eff_hidden_bias_write_address]
+                <= eff_hidden_bias_write_data;
 
         end
 
@@ -816,12 +1080,12 @@ module tpu_top #(
         // OUTPUT BIAS RUNTIME WRITE PORT
         // ----------------------------------------------------
 
-        if (output_bias_write_enable &&
+        if (eff_output_bias_write_enable &&
             (state == IDLE) &&
-            (output_bias_write_address < 6'd32)) begin
+            (eff_output_bias_write_address < 6'd32)) begin
 
-            output_bias_memory[output_bias_write_address]
-                <= output_bias_write_data;
+            output_bias_memory[eff_output_bias_write_address]
+                <= eff_output_bias_write_data;
 
         end
 
@@ -830,63 +1094,63 @@ module tpu_top #(
         // HIDDEN LAYER: EIGHT PARALLEL WEIGHT READS
         // ----------------------------------------------------
 
-        if (hidden_weight_bank_read_enable[0])
+        if (eff_hidden_weight_read_enable[0])
             hidden_weight_bank_data[0] <=
-                hidden_weight_bank0[hidden_weight_bank_address];
+                hidden_weight_bank0[eff_hidden_weight_read_address];
 
-        if (hidden_weight_bank_read_enable[1])
+        if (eff_hidden_weight_read_enable[1])
             hidden_weight_bank_data[1] <=
-                hidden_weight_bank1[hidden_weight_bank_address];
+                hidden_weight_bank1[eff_hidden_weight_read_address];
 
-        if (hidden_weight_bank_read_enable[2])
+        if (eff_hidden_weight_read_enable[2])
             hidden_weight_bank_data[2] <=
-                hidden_weight_bank2[hidden_weight_bank_address];
+                hidden_weight_bank2[eff_hidden_weight_read_address];
 
-        if (hidden_weight_bank_read_enable[3])
+        if (eff_hidden_weight_read_enable[3])
             hidden_weight_bank_data[3] <=
-                hidden_weight_bank3[hidden_weight_bank_address];
+                hidden_weight_bank3[eff_hidden_weight_read_address];
 
-        if (hidden_weight_bank_read_enable[4])
+        if (eff_hidden_weight_read_enable[4])
             hidden_weight_bank_data[4] <=
-                hidden_weight_bank4[hidden_weight_bank_address];
+                hidden_weight_bank4[eff_hidden_weight_read_address];
 
-        if (hidden_weight_bank_read_enable[5])
+        if (eff_hidden_weight_read_enable[5])
             hidden_weight_bank_data[5] <=
-                hidden_weight_bank5[hidden_weight_bank_address];
+                hidden_weight_bank5[eff_hidden_weight_read_address];
 
-        if (hidden_weight_bank_read_enable[6])
+        if (eff_hidden_weight_read_enable[6])
             hidden_weight_bank_data[6] <=
-                hidden_weight_bank6[hidden_weight_bank_address];
+                hidden_weight_bank6[eff_hidden_weight_read_address];
 
-        if (hidden_weight_bank_read_enable[7])
+        if (eff_hidden_weight_read_enable[7])
             hidden_weight_bank_data[7] <=
-                hidden_weight_bank7[hidden_weight_bank_address];
+                hidden_weight_bank7[eff_hidden_weight_read_address];
 
 
         // ----------------------------------------------------
-        // HIDDEN LAYER ACTIVATION READ
+        // HIDDEN LAYER / INPUT PIXEL ACTIVATION READ
         // ----------------------------------------------------
 
-        if (hidden_activation_read_enable)
+        if (eff_input_act_read_enable)
             hidden_activation_data <=
-                input_memory[hidden_activation_address];
+                input_memory[eff_input_act_read_address];
 
 
         // ----------------------------------------------------
         // HIDDEN LAYER PARAMETER READS
         // ----------------------------------------------------
 
-        if (hidden_bias_read_enable)
+        if (eff_hidden_bias_read_enable)
             hidden_bias_data <=
-                hidden_bias_memory[hidden_bias_address];
+                hidden_bias_memory[eff_hidden_bias_read_address];
 
         if (hidden_multiplier_read_enable)
-            hidden_multiplier_data <=
-                hidden_multiplier_memory[hidden_multiplier_address];
+            hidden_multiplier_data <= scratch_mode_active ?
+                32'sh60000000 : hidden_multiplier_memory[hidden_multiplier_address];
 
         if (hidden_shift_read_enable)
-            hidden_shift_data <=
-                hidden_shift_memory[hidden_shift_address];
+            hidden_shift_data <= scratch_mode_active ?
+                -8'sd13 : hidden_shift_memory[hidden_shift_address];
 
 
         // ----------------------------------------------------
@@ -906,63 +1170,70 @@ module tpu_top #(
         // OUTPUT LAYER: EIGHT PARALLEL WEIGHT READS
         // ----------------------------------------------------
 
-        if (output_weight_bank_read_enable[0])
+        if (eff_output_weight_read_enable[0])
             output_weight_bank_data[0] <=
-                output_weight_bank0[output_weight_bank_address];
+                output_weight_bank0[eff_output_weight_read_address];
 
-        if (output_weight_bank_read_enable[1])
+        if (eff_output_weight_read_enable[1])
             output_weight_bank_data[1] <=
-                output_weight_bank1[output_weight_bank_address];
+                output_weight_bank1[eff_output_weight_read_address];
 
-        if (output_weight_bank_read_enable[2])
+        if (eff_output_weight_read_enable[2])
             output_weight_bank_data[2] <=
-                output_weight_bank2[output_weight_bank_address];
+                output_weight_bank2[eff_output_weight_read_address];
 
-        if (output_weight_bank_read_enable[3])
+        if (eff_output_weight_read_enable[3])
             output_weight_bank_data[3] <=
-                output_weight_bank3[output_weight_bank_address];
+                output_weight_bank3[eff_output_weight_read_address];
 
-        if (output_weight_bank_read_enable[4])
+        if (eff_output_weight_read_enable[4])
             output_weight_bank_data[4] <=
-                output_weight_bank4[output_weight_bank_address];
+                output_weight_bank4[eff_output_weight_read_address];
 
-        if (output_weight_bank_read_enable[5])
+        if (eff_output_weight_read_enable[5])
             output_weight_bank_data[5] <=
-                output_weight_bank5[output_weight_bank_address];
+                output_weight_bank5[eff_output_weight_read_address];
 
-        if (output_weight_bank_read_enable[6])
+        if (eff_output_weight_read_enable[6])
             output_weight_bank_data[6] <=
-                output_weight_bank6[output_weight_bank_address];
+                output_weight_bank6[eff_output_weight_read_address];
 
-        if (output_weight_bank_read_enable[7])
+        if (eff_output_weight_read_enable[7])
             output_weight_bank_data[7] <=
-                output_weight_bank7[output_weight_bank_address];
+                output_weight_bank7[eff_output_weight_read_address];
 
 
         // ----------------------------------------------------
-        // OUTPUT LAYER ACTIVATION READ
+        // OUTPUT LAYER / HIDDEN ACTIVATION READ
         // ----------------------------------------------------
 
-        if (output_activation_read_enable)
+        if (eff_hidden_act_read_enable)
             output_activation_data <=
-                hidden_activation_buffer[output_activation_address];
+                hidden_activation_buffer[eff_hidden_act_read_address];
 
 
         // ----------------------------------------------------
         // OUTPUT LAYER PARAMETER READS
         // ----------------------------------------------------
 
-        if (output_bias_read_enable)
+        if (eff_output_bias_read_enable)
             output_bias_data <=
-                output_bias_memory[output_bias_address];
+                output_bias_memory[eff_output_bias_read_address];
 
         if (output_multiplier_read_enable)
-            output_multiplier_data <=
-                output_multiplier_memory[output_multiplier_address];
+            output_multiplier_data <= scratch_mode_active ?
+                32'sh60000000 : output_multiplier_memory[output_multiplier_address];
 
         if (output_shift_read_enable)
-            output_shift_data <=
-                output_shift_memory[output_shift_address];
+            output_shift_data <= scratch_mode_active ?
+                -8'sd7 : output_shift_memory[output_shift_address];
+
+
+        // ----------------------------------------------------
+        // TRAINING OUTPUT SCORE READ
+        // ----------------------------------------------------
+
+        tr_score_read_data <= output_scores[tr_score_read_address];
 
 
         // ----------------------------------------------------
@@ -990,6 +1261,8 @@ module tpu_top #(
 
             state <= IDLE;
 
+            scratch_mode_active <= 1'b0;
+
             predicted_class <= 5'd0;
 
             argmax_counter <= 5'd0;
@@ -1006,7 +1279,9 @@ module tpu_top #(
 
                 IDLE: begin
 
-                    if (start)
+                    if (init_random_start && !train_busy)
+                        scratch_mode_active <= 1'b1;
+                    else if (start && !train_busy)
                         state <= START_HIDDEN;
 
                 end
@@ -1142,6 +1417,6 @@ module tpu_top #(
 
     assign done = (state == FINISHED);
 
-    assign busy = (state != IDLE) && (state != FINISHED);
+    assign busy = ((state != IDLE) && (state != FINISHED)) | train_busy;
 
 endmodule
