@@ -8,10 +8,14 @@ Preserves `quickdraw_canvas_predict.py` untouched while supporting:
   - 0xAB / 0xBD : High-speed Single-Forward pipelined bulk dataset training
                   (2,000,000 baud + 8-slot Ping-Pong Ring Buffer + Sparse Bitmask)
   - 0xCC        : Blank-slate random weight [-15..+15] & zero-bias wipe
+  - Master CSV  : Appends every run into `training_logs.csv` and
+                  `val_predictions.csv` (separated by a blank row) for MATLAB.
 """
 
 from __future__ import annotations
 
+import csv
+from datetime import datetime
 import os
 
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
@@ -61,6 +65,9 @@ BASE_DIR = Path(__file__).resolve().parent
 MODEL_PATH = BASE_DIR / "quickdraw_dense_32_int8.tflite"
 DATA_DIR = BASE_DIR / "quickdraw_data"
 
+TRAINING_LOG_CSV = BASE_DIR / "training_logs.csv"
+VAL_PREDICTIONS_CSV = BASE_DIR / "val_predictions.csv"
+
 CANVAS_SIZE = 280
 MODEL_SIZE = 28
 BRUSH_WIDTH = 10
@@ -69,6 +76,14 @@ INVERT_IMAGE = False
 FPGA_CLOCK_FREQ_HZ = 100_000_000
 FPGA_INFERENCE_CYCLES = 134_629
 FPGA_INFERENCE_TIME_MS = (FPGA_INFERENCE_CYCLES / FPGA_CLOCK_FREQ_HZ) * 1000.0
+
+FIXED_VAL_PER_CLASS = 25
+DEFAULT_REDUCE_LR_PATIENCE = 4
+DEFAULT_CRASH_MAX_DROP = 5.0
+
+# Ordered firmware learning-rate ladder from highest LR to lowest LR
+LR_LADDER = [1, 2, 0, 3, 4, 5, 6, 7]
+LR_TO_RANK = {lr: idx for idx, lr in enumerate(LR_LADDER)}
 
 LR_PRESET_LABELS = [
     "0: Default Fine-Tune (sh 12/13)",
@@ -80,6 +95,24 @@ LR_PRESET_LABELS = [
     "6: Micro-Step (sh 16/17)",
     "7: Final Settle (sh 17/18)",
 ]
+
+
+def append_run_to_csv(csv_path: Path, fieldnames: list[str], rows: list[dict]) -> None:
+    """
+    Appends a training/prediction run to a single master CSV file.
+    Writes the header only if the file is new/empty, and inserts a blank row
+    between consecutive runs for clean visual separation and MATLAB parsing.
+    """
+    if not rows:
+        return
+    file_exists = csv_path.exists() and csv_path.stat().st_size > 0
+    with open(csv_path, "a", newline="", encoding="utf-8") as f:
+        if file_exists:
+            csv.writer(f).writerow([])
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if not file_exists:
+            writer.writeheader()
+        writer.writerows(rows)
 
 
 class QuickDrawTrainApp:
@@ -208,7 +241,7 @@ class QuickDrawTrainApp:
         self.btn_train_sketch.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         ft_frame.columnconfigure(1, weight=1)
 
-        right_col = tk.Frame(outer, width=450)
+        right_col = tk.Frame(outer, width=460)
         right_col.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
         conn_frame = tk.LabelFrame(
@@ -277,7 +310,7 @@ class QuickDrawTrainApp:
         ).grid(row=1, column=1, sticky="w", padx=(4, 10))
 
         tk.Label(scratch_frame, text="Samples/Cls:").grid(row=1, column=2, sticky="w")
-        self.samples_per_cls_var = tk.IntVar(value=200)
+        self.samples_per_cls_var = tk.IntVar(value=500)
         tk.Spinbox(
             scratch_frame,
             from_=10,
@@ -288,7 +321,7 @@ class QuickDrawTrainApp:
         ).grid(row=1, column=3, sticky="w", padx=(4, 0))
 
         tk.Label(scratch_frame, text="Epochs:").grid(row=2, column=0, sticky="w", pady=(4, 0))
-        self.epochs_var = tk.IntVar(value=12)
+        self.epochs_var = tk.IntVar(value=40)
         tk.Spinbox(
             scratch_frame, from_=1, to=50, textvariable=self.epochs_var, width=5
         ).grid(row=2, column=1, sticky="w", padx=(4, 10), pady=(4, 0))
@@ -305,8 +338,35 @@ class QuickDrawTrainApp:
             variable=self.fresh_samples_var,
         ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(2, 0))
 
+        self.reduce_lr_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            scratch_frame,
+            text="ReduceLROnPlateau (LR 4→5→6→7)",
+            variable=self.reduce_lr_var,
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
+        tk.Label(scratch_frame, text="Patience:").grid(row=4, column=2, sticky="w", pady=(2, 0))
+        self.patience_var = tk.IntVar(value=DEFAULT_REDUCE_LR_PATIENCE)
+        tk.Spinbox(
+            scratch_frame, from_=1, to=20, textvariable=self.patience_var, width=5
+        ).grid(row=4, column=3, sticky="w", padx=(4, 0), pady=(2, 0))
+
+        self.crash_guard_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            scratch_frame,
+            text=f"Crash Guard (≥{DEFAULT_CRASH_MAX_DROP:.0f}% drop)",
+            variable=self.crash_guard_var,
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
+        self.export_csv_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            scratch_frame,
+            text="Append CSV logs (MATLAB)",
+            variable=self.export_csv_var,
+        ).grid(row=5, column=2, columnspan=2, sticky="w", pady=(2, 0))
+
         btn_row = tk.Frame(scratch_frame)
-        btn_row.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(6, 4))
+        btn_row.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(6, 4))
 
         self.btn_dataset_train = tk.Button(
             btn_row,
@@ -328,7 +388,7 @@ class QuickDrawTrainApp:
         self.progress_bar = ttk.Progressbar(
             scratch_frame, variable=self.progress_var, maximum=100.0
         )
-        self.progress_bar.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(4, 0))
+        self.progress_bar.grid(row=7, column=0, columnspan=4, sticky="ew", pady=(4, 0))
 
         status_frame = tk.LabelFrame(
             right_col, text="Prediction Telemetry & Training Log", padx=8, pady=6
@@ -337,7 +397,7 @@ class QuickDrawTrainApp:
 
         self.status_text = tk.Text(
             status_frame,
-            width=56,
+            width=58,
             height=15,
             font=("Consolas", 9),
             state=tk.DISABLED,
@@ -353,7 +413,7 @@ class QuickDrawTrainApp:
             "Ready (2,000,000 Baud + 8-Slot Ping-Pong + 8-Byte Bitmask Sparse).\n"
             "- Draw on the canvas (or click 'Load Sample') and click 'Predict'.\n"
             "- Pick a Target Label and click 'Train Drawing on FPGA (0xBB)' to fine-tune.\n"
-            "- Click 'Train From Scratch (Dataset)' for fast pipelined 8-epoch training."
+            "- Click 'Train From Scratch (Dataset)' — logs append to training_logs.csv & val_predictions.csv."
         )
 
     # ========================================================
@@ -684,6 +744,10 @@ class QuickDrawTrainApp:
             do_wipe = bool(self.wipe_first_var.get())
             allow_sparse = bool(self.sparse_var.get())
             fresh_each_ep = bool(self.fresh_samples_var.get())
+            reduce_lr = bool(self.reduce_lr_var.get())
+            patience = max(1, int(self.patience_var.get()))
+            crash_guard = bool(self.crash_guard_var.get())
+            export_csv = bool(self.export_csv_var.get())
         except ValueError as exc:
             messagebox.showerror("Invalid Parameters", str(exc))
             return
@@ -695,7 +759,19 @@ class QuickDrawTrainApp:
 
         worker = threading.Thread(
             target=self._dataset_training_worker,
-            args=(num_classes, samples_per_cls, epochs, do_wipe, allow_sparse, fresh_each_ep),
+            args=(
+                num_classes,
+                samples_per_cls,
+                epochs,
+                do_wipe,
+                allow_sparse,
+                fresh_each_ep,
+                reduce_lr,
+                patience,
+                crash_guard,
+                DEFAULT_CRASH_MAX_DROP,
+                export_csv,
+            ),
             daemon=True,
         )
         worker.start()
@@ -716,13 +792,27 @@ class QuickDrawTrainApp:
         do_wipe: bool,
         allow_sparse: bool,
         fresh_each_ep: bool = True,
+        reduce_lr: bool = True,
+        patience: int = DEFAULT_REDUCE_LR_PATIENCE,
+        crash_guard: bool = True,
+        max_drop: float = DEFAULT_CRASH_MAX_DROP,
+        export_csv: bool = True,
     ) -> None:
-        val_per_cls = min(25, max(10, samples_per_cls // 8))
+        val_per_cls = FIXED_VAL_PER_CLASS
         win = PING_PONG_WINDOW if allow_sparse else 8
+        run_id = datetime.now().strftime("%Y%m%d_%H%M%S") + f"_{num_classes}cls_{samples_per_cls}spc"
+        epoch_rows: list[dict] = []
+        last_val_preds: np.ndarray | None = None
+        y_val: np.ndarray | None = None
+
         try:
+            rlr_info = f"ReduceLROnPlateau: ON (patience={patience})" if reduce_lr else "ReduceLROnPlateau: OFF"
+            cg_info = f"Crash Guard: ON (≥{max_drop:.1f}% drop)" if crash_guard else "Crash Guard: OFF (full run)"
             self._ui_log(
-                f"=== PIPELINED TRAINING ({num_classes} cls, "
-                f"{samples_per_cls}/cls, {epochs} ep) ===\n"
+                f"=== PIPELINED TRAINING ({num_classes} cls, {samples_per_cls}/cls, "
+                f"{epochs} ep, val={val_per_cls}/cls) ===\n"
+                f"Run ID: {run_id}\n"
+                f"{rlr_info} | {cg_info}\n"
                 f"Loading & bitmask-encoding sketches from {DATA_DIR.name}/...",
                 append=False,
                 progress=0.0,
@@ -769,12 +859,26 @@ class QuickDrawTrainApp:
 
                 rng = np.random.default_rng(123)
                 final_val_acc = pre_acc
+                best_val_acc = -1.0
+                best_epoch = 0
+                no_improve_epochs = 0
+                prev_lr_preset: int | None = None
+                min_lr_rank = 0
+                crash_stopped = False
                 t_run = time.perf_counter()
 
                 for ep in range(1, epochs + 1):
                     if self.stop_requested:
                         break
-                    lr_preset = select_lr_preset(ep, epochs)
+
+                    sched_lr = select_lr_preset(ep, epochs)
+                    eff_rank = max(LR_TO_RANK[sched_lr], min_lr_rank)
+                    lr_preset = LR_LADDER[eff_rank]
+
+                    if lr_preset != prev_lr_preset:
+                        no_improve_epochs = 0
+                        prev_lr_preset = lr_preset
+
                     if fresh_each_ep and ep > 1:
                         x_ep, y_train = load_quickdraw_epoch_slice(
                             data_dir=DATA_DIR,
@@ -819,26 +923,118 @@ class QuickDrawTrainApp:
                         break
 
                     ep_sec = time.perf_counter() - t_ep
-                    final_val_acc = evaluate_accuracy(
-                        self.tpu, x_val, y_val, encoded_sparse=val_sparse,
-                        allow_sparse=allow_sparse, window_size=win,
+
+                    # Evaluate held-out validation & retain predictions for MATLAB confusion matrix
+                    val_preds = self.tpu.predict_batch_pipelined(
+                        x_val,
+                        encoded_sparse=val_sparse,
+                        allow_sparse=allow_sparse,
+                        window_size=win,
                     )
+                    last_val_preds = val_preds
+                    final_val_acc = (100.0 * int(np.sum(val_preds == y_val))) / max(1, len(y_val))
+                    online_acc = 100.0 * hits / max(1, done_n)
+                    img_per_sec = done_n / max(1e-6, ep_sec)
+
+                    epoch_rows.append(
+                        {
+                            "run_id": run_id,
+                            "epoch": ep,
+                            "lr_preset": lr_preset,
+                            "val_acc": round(final_val_acc, 4),
+                            "online_acc": round(online_acc, 4),
+                            "epoch_sec": round(ep_sec, 3),
+                            "img_per_sec": round(img_per_sec, 2),
+                        }
+                    )
+
+                    if final_val_acc > best_val_acc:
+                        best_val_acc = final_val_acc
+                        best_epoch = ep
+                        no_improve_epochs = 0
+                    elif lr_preset in (4, 5, 6):
+                        no_improve_epochs += 1
+
                     pct = 100.0 * (ep * len(x_train)) / max(1, total_steps)
                     self._ui_log(
                         f"Epoch {ep:2d}/{epochs} (LR={lr_preset}) | "
                         f"Val Acc: {final_val_acc:6.2f}% | "
-                        f"Online: {100.0 * hits / max(1, done_n):5.1f}% | "
+                        f"Online: {online_acc:5.1f}% | "
                         f"{ep_sec:.1f}s",
                         progress=pct,
                     )
 
+                    # Crash-only guard (post-warmup LR=3..7)
+                    if crash_guard and lr_preset in (3, 4, 5, 6, 7):
+                        if max_drop > 0.0 and (best_val_acc - final_val_acc) >= max_drop:
+                            self._ui_log(
+                                f"[Crash Guard] Val Acc dropped {best_val_acc - final_val_acc:.2f}% "
+                                f"below peak ({best_val_acc:.2f}% at Ep {best_epoch})."
+                            )
+                            crash_stopped = True
+                            break
+
+                    # ReduceLROnPlateau: step down LR=4 -> 5 -> 6 -> 7 instead of halting
+                    if reduce_lr and lr_preset in (4, 5, 6) and patience > 0:
+                        if no_improve_epochs >= patience:
+                            next_rank = min(len(LR_LADDER) - 1, eff_rank + 1)
+                            if next_rank > eff_rank:
+                                min_lr_rank = next_rank
+                                no_improve_epochs = 0
+                                self._ui_log(
+                                    f"[ReduceLR] Plateaued {patience} ep in LR={lr_preset} "
+                                    f"-> stepping down to LR={LR_LADDER[next_rank]} next epoch."
+                                )
+
                 total_sec = time.perf_counter() - t_run
 
+            # Append telemetry & final validation predictions to single master CSV files
+            csv_msg = ""
+            if export_csv and epoch_rows:
+                append_run_to_csv(
+                    TRAINING_LOG_CSV,
+                    ["run_id", "epoch", "lr_preset", "val_acc", "online_acc", "epoch_sec", "img_per_sec"],
+                    epoch_rows,
+                )
+                csv_files = [TRAINING_LOG_CSV.name]
+                if last_val_preds is not None and y_val is not None:
+                    pred_rows = [
+                        {
+                            "run_id": run_id,
+                            "y_true_id": int(yt),
+                            "y_pred_id": int(yp),
+                            "y_true_label": CLASSES[int(yt)],
+                            "y_pred_label": CLASSES[int(yp)],
+                        }
+                        for yt, yp in zip(y_val, last_val_preds)
+                    ]
+                    append_run_to_csv(
+                        VAL_PREDICTIONS_CSV,
+                        ["run_id", "y_true_id", "y_pred_id", "y_true_label", "y_pred_label"],
+                        pred_rows,
+                    )
+                    csv_files.append(VAL_PREDICTIONS_CSV.name)
+                csv_msg = f"\nAppended run '{run_id}' to: {', '.join(csv_files)}"
+
             if self.stop_requested:
-                self._ui_log("\nTraining stopped by user.")
+                peak_str = (
+                    f" | Peak Val Acc: {best_val_acc:.2f}% (Epoch {best_epoch})"
+                    if best_epoch > 0
+                    else ""
+                )
+                self._ui_log(f"\nTraining stopped by user.{peak_str}{csv_msg}")
+            elif crash_stopped:
+                self._ui_log(
+                    f"\nCRASH-STOPPED in {total_sec:.1f}s! "
+                    f"Final Val Acc: {final_val_acc:.2f}% | "
+                    f"Peak Val Acc: {best_val_acc:.2f}% (Epoch {best_epoch}){csv_msg}",
+                    progress=100.0,
+                )
             else:
                 self._ui_log(
-                    f"\nCOMPLETE in {total_sec:.1f}s! Final Val Acc: {final_val_acc:.2f}%",
+                    f"\nCOMPLETE in {total_sec:.1f}s! "
+                    f"Final Val Acc: {final_val_acc:.2f}% | "
+                    f"Peak Val Acc: {best_val_acc:.2f}% (Epoch {best_epoch}){csv_msg}",
                     progress=100.0,
                 )
 

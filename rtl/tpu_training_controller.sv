@@ -18,8 +18,10 @@
 //       * 3-stage pipelined hidden-error rounder/shifter/clamper
 //         overlapped with existing activation read wait states
 //         (0 extra latency cycles, 1 LUT level into LUTRAM).
-//       * 2-stage pipelined INT32 bias updater overlapped with
-//         existing bias memory read wait states.
+//       * 2-stage pipelined INT32 bias updater with zero-drift
+//         stochastic/symmetric rounding overlapped with existing
+//         bias memory read wait states.
+//   - LR-Coupled Stochastic L2 Decay (prevents low-LR weight erosion).
 //   - Hardware Sparsity / Zero-Tile Skipping on zero deltas/acts.
 // ============================================================
 module tpu_training_controller #(
@@ -38,7 +40,7 @@ module tpu_training_controller #(
     input  logic [4:0]  target_class,
     input  logic        use_cpu_delta,   // 0 = Hardware Softmax+CE, 1 = CPU delta_o
     input  logic        round_mode,      // 0 = Deterministic nearest, 1 = LFSR stochastic
-    input  logic        l2_enable = 1'b0,// 1 = Stochastic L2 weight decay (grad + 4*w_old)
+    input  logic        l2_enable = 1'b0,// 1 = LR-coupled stochastic L2 weight decay
     input  logic [4:0]  out_lr_shift,    // Output layer learning-rate right shift
     input  logic [4:0]  hid_lr_shift,    // Hidden layer learning-rate right shift
     input  logic [4:0]  err_shift,       // Right shift on W_o^T * delta_o -> INT8 delta_h
@@ -125,7 +127,6 @@ module tpu_training_controller #(
     // ========================================================
     // 1. DISTRIBUTED ERROR BUFFERS (0 BRAM TILES)
     // ========================================================
-
     (* ram_style = "distributed" *)
     logic signed [7:0] output_error_buffer [0:31];
 
@@ -135,13 +136,11 @@ module tpu_training_controller #(
     assign debug_output_error_data = output_error_buffer[debug_error_read_address[4:0]];
     assign debug_hidden_error_data = hidden_error_buffer[debug_error_read_address];
 
-
     // ========================================================
     // 2. 24-BIT MAXIMAL-LENGTH LFSR (PERIOD = 16,777,215)
     //    Polynomial: x^24 + x^23 + x^22 + x^17 + 1
     //    Covers all 104,448 weights >160x without repetition!
     // ========================================================
-
     logic [23:0] lfsr_reg;
     logic        lfsr_feedback;
 
@@ -167,11 +166,9 @@ module tpu_training_controller #(
         (rand_tap5_comb == 5'h10) ? 8'sd0 :
         $signed({{3{rand_tap5_comb[4]}}, rand_tap5_comb});
 
-
     // ========================================================
     // 3. INTEGER EXP LUT FOR HARDWARE SOFTMAX + CROSS-ENTROPY
     // ========================================================
-
     function automatic logic [8:0] softmax_exp_lut(input logic [8:0] diff);
         case (diff)
             9'd0:    softmax_exp_lut = 9'd256;
@@ -210,11 +207,9 @@ module tpu_training_controller #(
         endcase
     endfunction
 
-
     // ========================================================
     // 4. FSM STATES
     // ========================================================
-
     typedef enum logic [5:0] {
         ST_IDLE               = 6'd0,
 
@@ -295,7 +290,6 @@ module tpu_training_controller #(
 
     state_t state;
 
-
     // ========================================================
     // 5. INTERNAL REGISTERS & PIPELINE LATCHES
     // ========================================================
@@ -360,23 +354,22 @@ module tpu_training_controller #(
     logic               pipe_is_neg_reg;    // P1: sign of gradient
     logic [15:0]        pipe_mag_reg;       // P1: 16-bit |gradient|
     logic [23:0]        pipe_rand24_reg;    // P1: masked 24-bit LFSR threshold
-    logic               pipe_l2_decay_reg;  // P1: 1-LSB stochastic L2 decay hit (|w|/2^19)
+    logic               pipe_l2_decay_reg;  // P1: 1-LSB LR-coupled stochastic L2 decay hit
     logic [8:0]         pipe_step_base_reg; // P2: clamped integer shift result
     logic               pipe_round_up_reg;  // P2: fractional rounding carry
 
     // Shift-and-add address helper: hg_cnt * 784 = hg*(512 + 256 + 16)
     (* use_dsp = "no" *)
     logic [13:0] hg_times_784;
+
     assign hg_times_784 =
         ({9'd0, hg_cnt} << 9) +
         ({9'd0, hg_cnt} << 8) +
         ({9'd0, hg_cnt} << 4);
 
-
     // ========================================================
     // 6. SHORT COMBINATIONAL STAGE HELPERS (<= 5 LOGIC LEVELS)
     // ========================================================
-
     logic signed [8:0] score_ext;
     logic [8:0]        score_diff;
     logic [8:0]        current_exp;
@@ -400,16 +393,36 @@ module tpu_training_controller #(
         end
     end
 
-    // Stage B pipelined error combinational wires
+    // Stage B pipelined error combinational wires (symmetric round-half-away-from-zero)
     logic signed [31:0] sel_err_acc_comb;
+    logic signed [31:0] err_round_offset_comb;
     logic signed [31:0] relu_shifted_comb;
-    assign sel_err_acc_comb  = err_acc[sub_cnt[2:0]];
-    assign relu_shifted_comb = relu_rounded_reg >>> err_shift_reg;
 
-    // Stage C1/D1 bias saturating subtract combinational wires
+    assign sel_err_acc_comb      = err_acc[sub_cnt[2:0]];
+    assign err_round_offset_comb = sel_err_acc_comb[31] ? (err_half_reg - 32'sd1) : err_half_reg;
+    assign relu_shifted_comb     = relu_rounded_reg >>> err_shift_reg;
+
+    // Stage C1/D1 zero-drift bias step & saturating subtract combinational wires
+    //   - lr_shift <= 14: exact integer shift (0 fractional bits)
+    //   - lr_shift >  14 & round_mode == 1: exact unbiased stochastic rounding
+    //       E[((delta<<14) + U(0..2^s-1)) >>> s] == delta / 2^(s-14) for +/- delta
+    //   - lr_shift >  14 & round_mode == 0: symmetric round-half-away-from-zero
+    logic signed [31:0] bias_scaled_comb;
+    logic signed [31:0] bias_round_offset_comb;
+    logic signed [31:0] bias_step_next_comb;
     logic signed [31:0] bias_old_mux_comb;
     logic signed [32:0] bias_diff33_comb;
     logic signed [31:0] bias_clamped_comb;
+
+    assign bias_scaled_comb =
+        $signed({{24{bias_delta_latch[7]}}, bias_delta_latch}) <<< 14;
+    assign bias_round_offset_comb =
+        (active_lr_shift_reg <= 5'd14) ? 32'sd0 :
+        (round_mode_reg ? $signed({8'd0, (lfsr_reg & active_lr_mask_reg)})
+                        : (bias_delta_latch[7] ? (active_bias_half_reg - 32'sd1)
+                                               : active_bias_half_reg));
+    assign bias_step_next_comb =
+        (bias_scaled_comb + bias_round_offset_comb) >>> active_lr_shift_reg;
 
     assign bias_old_mux_comb = rmw_is_output ? output_bias_read_data : hidden_bias_read_data;
     assign bias_diff33_comb  = $signed({bias_old_mux_comb[31], bias_old_mux_comb}) -
@@ -446,15 +459,28 @@ module tpu_training_controller #(
     logic signed [10:0] w_updated_comb;
     logic signed [7:0]  w_clamped_comb;
     logic [7:0]         old_w_abs_comb;
+    logic               l2_base_hit_comb;
+    logic               l2_lr_gate_comb;
 
     assign old_w_abs_comb     = pipe_old_w_reg[7] ? (-pipe_old_w_reg) : pipe_old_w_reg;
+
+    // LR-Coupled L2 Gate (reuses single 19-bit comparator, 0 extra timing levels):
+    //   - lr_shift <= 13 (LR 1, 2, 0, 3): full rate  P = |w| / 2^19
+    //   - lr_shift == 14 (LR 4)         : half rate  P = |w| / 2^20 (gated by !lfsr_reg[4])
+    //   - lr_shift >= 15 (LR 5, 6, 7)   : OFF so low-LR polishing plateaus cleanly
+    assign l2_base_hit_comb   = ({11'd0, old_w_abs_comb} > lfsr_reg[23:5]);
+    assign l2_lr_gate_comb    = (active_lr_shift_reg <= 5'd13) ||
+                                ((active_lr_shift_reg == 5'd14) && !lfsr_reg[4]);
+
     assign w_step10_comb      = {1'b0, pipe_step_base_reg} + {9'd0, pipe_round_up_reg};
     assign w_step_sat_comb    = (w_step10_comb > 10'd255) ? 11'sd255 : $signed({1'b0, w_step10_comb});
     assign w_signed_step_comb = pipe_is_neg_reg ? (-w_step_sat_comb) : w_step_sat_comb;
+
     // If stochastic L2 triggered, nudge old_w 1 LSB toward 0 (subtract +1 if w>0, -1 if w<0)
     assign w_l2_nudge_comb    = !pipe_l2_decay_reg ? 11'sd0 :
                                 (pipe_old_w_reg > 8'sd0 ? 11'sd1 :
                                 (pipe_old_w_reg < 8'sd0 ? -11'sd1 : 11'sd0));
+
     assign w_updated_comb     = $signed({{3{pipe_old_w_reg[7]}}, pipe_old_w_reg}) -
                                 w_signed_step_comb - w_l2_nudge_comb;
 
@@ -469,11 +495,9 @@ module tpu_training_controller #(
 
     integer i, j;
 
-
     // ========================================================
     // 7. CYCLE COUNTER
     // ========================================================
-
     always_ff @(posedge clk) begin
         if (reset) begin
             train_cycles <= 32'd0;
@@ -490,25 +514,22 @@ module tpu_training_controller #(
     assign done = (state == ST_FINISHED);
     assign busy = busy_reg;
 
-
     // ========================================================
     // 8. MAIN PIPELINED BACKPROPAGATION SEQUENCER
     // ========================================================
-
     always_ff @(posedge clk) begin
         if (reset) begin
             state    <= ST_IDLE;
             busy_reg <= 1'b0;
-
             lfsr_reg <= 24'hA5C3E1;
 
-            target_class_reg    <= 5'd0;
-            round_mode_reg      <= 1'b0;
-            l2_enable_reg       <= 1'b0;
-            out_lr_shift_reg    <= 5'd12;
-            hid_lr_shift_reg    <= 5'd12;
-            err_shift_reg       <= 5'd7;
-            err_half_reg        <= 32'sd64;
+            target_class_reg     <= 5'd0;
+            round_mode_reg       <= 1'b0;
+            l2_enable_reg        <= 1'b0;
+            out_lr_shift_reg     <= 5'd12;
+            hid_lr_shift_reg     <= 5'd12;
+            err_shift_reg        <= 5'd7;
+            err_half_reg         <= 32'sd64;
 
             rmw_is_output        <= 1'b1;
             active_lr_shift_reg  <= 5'd12;
@@ -572,19 +593,16 @@ module tpu_training_controller #(
             hidden_weight_write_bank    <= 3'd0;
             hidden_weight_write_address <= 14'd0;
             hidden_weight_write_data    <= 8'sd0;
-
             output_weight_write_enable  <= 1'b0;
             output_weight_write_bank    <= 3'd0;
             output_weight_write_address <= 9'd0;
             output_weight_write_data    <= 8'sd0;
-
-            hidden_bias_write_enable  <= 1'b0;
-            hidden_bias_write_address <= 7'd0;
-            hidden_bias_write_data    <= 32'sd0;
-
-            output_bias_write_enable  <= 1'b0;
-            output_bias_write_address <= 5'd0;
-            output_bias_write_data    <= 32'sd0;
+            hidden_bias_write_enable    <= 1'b0;
+            hidden_bias_write_address   <= 7'd0;
+            hidden_bias_write_data      <= 32'sd0;
+            output_bias_write_enable    <= 1'b0;
+            output_bias_write_address   <= 5'd0;
+            output_bias_write_data      <= 32'sd0;
 
             for (i = 0; i < 8; i = i + 1) begin
                 err_acc[i]         <= 32'sd0;
@@ -594,7 +612,6 @@ module tpu_training_controller #(
                     tile_weight[i][j] <= 8'sd0;
             end
         end else begin
-
             // Default single-cycle pulses
             tile_start                 <= 1'b0;
             hidden_act_read_enable     <= 1'b0;
@@ -623,7 +640,6 @@ module tpu_training_controller #(
             end
 
             case (state)
-
                 // ============================================
                 // IDLE: Latch config & precompute err_half_reg
                 // ============================================
@@ -696,7 +712,6 @@ module tpu_training_controller #(
 
                 ST_A_EXP_ACCUM: begin
                     sum_exp_reg <= sum_exp_reg + {6'd0, current_exp};
-
                     if (idx_cnt == 6'd31) begin
                         idx_cnt <= 6'd0;
                         state   <= ST_A_NORM_ADDR;
@@ -730,7 +745,6 @@ module tpu_training_controller #(
                         div_rem_reg               <= div_rem_reg - ({7'd0, sum_exp_reg} << div_bit_cnt);
                         div_quot_reg[div_bit_cnt] <= 1'b1;
                     end
-
                     if (div_bit_cnt == 4'd0)
                         state <= ST_A_NORM_STORE;
                     else
@@ -760,7 +774,6 @@ module tpu_training_controller #(
                 ST_B_GROUP_INIT: begin
                     for (i = 0; i < 8; i = i + 1)
                         err_acc[i] <= 32'sd0;
-
                     og_cnt                  <= 3'd0;
                     tile_b_signed           <= 1'b1;
                     tile_outer_product_mode <= 1'b0;
@@ -770,7 +783,6 @@ module tpu_training_controller #(
                 ST_B_LOAD_DELTA_O: begin
                     for (i = 0; i < 8; i = i + 1)
                         tile_activation[i] <= output_error_buffer[{og_cnt[1:0], i[2:0]}];
-
                     sub_cnt <= 4'd0;
                     state   <= ST_B_LOAD_WT_ADDR;
                 end
@@ -822,16 +834,14 @@ module tpu_training_controller #(
                 end
 
                 // Overlapped 3-stage ReLU error pipeline (0 extra cycles!):
-                //   RELU_ADDR  -> mux err_acc & add rounding half-LSB
+                //   RELU_ADDR  -> mux err_acc & add symmetric rounding half-LSB
                 //   RELU_WAIT  -> arithmetic shift & clamp to INT8 FF
                 //   RELU_STORE -> 1-LUT ReLU gate into hidden_error_buffer
                 ST_B_RELU_ADDR: begin
                     hidden_act_read_enable  <= 1'b1;
                     hidden_act_read_address <= ({27'd0, hg_cnt} << 3) + {28'd0, sub_cnt};
-
                     relu_rounded_reg <= (err_shift_reg == 5'd0) ? sel_err_acc_comb
-                                                                : (sel_err_acc_comb + err_half_reg);
-
+                                                                : (sel_err_acc_comb + err_round_offset_comb);
                     state <= ST_B_RELU_WAIT;
                 end
 
@@ -842,7 +852,6 @@ module tpu_training_controller #(
                         relu_clamped_reg <= -8'sd127;
                     else
                         relu_clamped_reg <= relu_shifted_comb[7:0];
-
                     state <= ST_B_RELU_STORE;
                 end
 
@@ -885,8 +894,7 @@ module tpu_training_controller #(
                 end
 
                 ST_C_BIAS_WAIT: begin
-                    bias_step_reg <= (($signed({{24{bias_delta_latch[7]}}, bias_delta_latch}) <<< 14) +
-                                      active_bias_half_reg) >>> active_lr_shift_reg;
+                    bias_step_reg <= bias_step_next_comb;
                     state         <= ST_C_BIAS_WRITE;
                 end
 
@@ -916,8 +924,8 @@ module tpu_training_controller #(
                         for (j = 1; j < 8; j = j + 1)
                             tile_weight[i][j] <= 8'sd0;
                     end
-                    delta_nonzero_flag <= any_out_delta_comb;
 
+                    delta_nonzero_flag <= any_out_delta_comb;
                     if (!any_out_delta_comb) begin
                         hg_cnt <= 5'd15;
                         state  <= ST_C_NEXT_TILE;
@@ -1022,8 +1030,7 @@ module tpu_training_controller #(
                 end
 
                 ST_D_BIAS_WAIT: begin
-                    bias_step_reg <= (($signed({{24{bias_delta_latch[7]}}, bias_delta_latch}) <<< 14) +
-                                      active_bias_half_reg) >>> active_lr_shift_reg;
+                    bias_step_reg <= bias_step_next_comb;
                     state         <= ST_D_BIAS_WRITE;
                 end
 
@@ -1053,8 +1060,8 @@ module tpu_training_controller #(
                         for (j = 1; j < 8; j = j + 1)
                             tile_weight[i][j] <= 8'sd0;
                     end
-                    delta_nonzero_flag <= any_hid_delta_comb;
 
+                    delta_nonzero_flag <= any_hid_delta_comb;
                     if (!any_hid_delta_comb) begin
                         fg_cnt <= 7'd97;
                         state  <= ST_D_NEXT_TILE;
@@ -1152,10 +1159,9 @@ module tpu_training_controller #(
                     pipe_is_neg_reg   <= pipe_grad_reg[16];
                     pipe_mag_reg      <= pipe_grad_reg[16] ? (-pipe_grad_reg[15:0]) : pipe_grad_reg[15:0];
                     pipe_rand24_reg   <= lfsr_reg & active_lr_mask_reg;
-                    // Calibrated per-sample L2 weight decay: P(1-LSB decay) = |w| / 2^19 (~2e-6 * |w|)
-                    pipe_l2_decay_reg <= l2_enable_reg &&
-                                         (active_lr_shift_reg <= 5'd18) &&
-                                         ({11'd0, old_w_abs_comb} > lfsr_reg[23:5]);
+                    // LR-coupled stochastic L2 decay:
+                    //   lr_shift <= 13 -> |w|/2^19, lr_shift == 14 -> |w|/2^20, lr_shift >= 15 -> OFF
+                    pipe_l2_decay_reg <= l2_enable_reg && l2_lr_gate_comb && l2_base_hit_comb;
                     state             <= ST_RMW_P2_SHIFT;
                 end
 
@@ -1201,7 +1207,6 @@ module tpu_training_controller #(
                     output_bias_write_enable  <= 1'b1;
                     output_bias_write_address <= bias_cnt[4:0];
                     output_bias_write_data    <= 32'sd0;
-
                     if (bias_cnt == 8'd31) begin
                         bias_cnt <= 8'd0;
                         state    <= ST_INIT_HID_BIAS;
@@ -1214,7 +1219,6 @@ module tpu_training_controller #(
                     hidden_bias_write_enable  <= 1'b1;
                     hidden_bias_write_address <= bias_cnt[6:0];
                     hidden_bias_write_data    <= 32'sd0;
-
                     if (bias_cnt == 8'd127) begin
                         current_out_addr <= 9'd0;
                         row_cnt          <= 4'd0;
@@ -1229,7 +1233,6 @@ module tpu_training_controller #(
                     output_weight_write_bank    <= row_cnt[2:0];
                     output_weight_write_address <= current_out_addr;
                     output_weight_write_data    <= rand_init_weight_comb;
-
                     if (row_cnt == 4'd7) begin
                         row_cnt <= 4'd0;
                         if (current_out_addr == 9'd511) begin
@@ -1248,7 +1251,6 @@ module tpu_training_controller #(
                     hidden_weight_write_bank    <= row_cnt[2:0];
                     hidden_weight_write_address <= current_hid_addr;
                     hidden_weight_write_data    <= rand_init_weight_comb;
-
                     if (row_cnt == 4'd7) begin
                         row_cnt <= 4'd0;
                         if (current_hid_addr == 14'd12543) begin
@@ -1271,7 +1273,6 @@ module tpu_training_controller #(
                     busy_reg <= 1'b0;
                     state    <= ST_IDLE;
                 end
-
             endcase
         end
     end
