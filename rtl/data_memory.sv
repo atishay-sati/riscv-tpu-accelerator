@@ -107,11 +107,13 @@ module data_memory #(
     assign word_address = address[31:2];
     assign byte_offset  = address[1:0];
 
-    // DEPTH=1024 means that the upper 20 address bits
-    // must be zero for an address to be valid.
+    // Parameterized byte-address range check for DEPTH 32-bit words
+    // (e.g., DEPTH=1024 -> 4096B [11:0], DEPTH=2048 -> 8192B [12:0]).
+    localparam integer BYTE_ADDR_BITS = $clog2(DEPTH * 4);
+
     logic cpu_address_valid;
 
-    assign cpu_address_valid = (address[31:12] == 20'b0);
+    assign cpu_address_valid = (address[31:BYTE_ADDR_BITS] == '0);
 
 
     //========================================================
@@ -127,12 +129,12 @@ module data_memory #(
     assign external_byte_offset =
         external_write_address[1:0];
 
-    // UART byte addresses must also be within the
-    // 4096-byte memory address range.
+    // UART byte addresses must also be within the parameterized
+    // memory byte-address range.
     logic external_address_valid;
 
     assign external_address_valid =
-        (external_write_address[31:12] == 20'b0);
+        (external_write_address[31:BYTE_ADDR_BITS] == '0);
 
 
     //========================================================

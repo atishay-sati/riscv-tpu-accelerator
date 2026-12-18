@@ -102,9 +102,10 @@ module rv32i_cpu #(
     input logic [31:0] external_write_address,
     input logic [7:0]  external_write_data,
 
-    // Optional UART packet metadata & persistent TPU reset override
-    input logic [1:0]  uart_packet_mode          = 2'd0,
+    // Optional UART packet metadata, Ping-Pong slot base & persistent TPU reset override
+    input logic [2:0]  uart_packet_mode          = 3'd0,
     input logic [7:0]  uart_packet_param         = 8'd0,
+    input logic [15:0] uart_slot_base            = 16'h0000,
     input logic        tpu_reset_override_enable = 1'b0,
     input logic        tpu_reset_override        = 1'b0,
 
@@ -258,6 +259,7 @@ module rv32i_cpu #(
     logic [4:0]         tpu_train_target_class;
     logic               tpu_train_use_cpu_delta;
     logic               tpu_train_round_mode;
+    logic               tpu_train_l2_enable;
     logic [4:0]         tpu_train_out_lr_shift;
     logic [4:0]         tpu_train_hid_lr_shift;
     logic [4:0]         tpu_train_err_shift;
@@ -507,6 +509,7 @@ module rv32i_cpu #(
         .tpu_train_target_class    (tpu_train_target_class),
         .tpu_train_use_cpu_delta   (tpu_train_use_cpu_delta),
         .tpu_train_round_mode      (tpu_train_round_mode),
+        .tpu_train_l2_enable       (tpu_train_l2_enable),
         .tpu_train_out_lr_shift    (tpu_train_out_lr_shift),
         .tpu_train_hid_lr_shift    (tpu_train_hid_lr_shift),
         .tpu_train_err_shift       (tpu_train_err_shift),
@@ -523,7 +526,8 @@ module rv32i_cpu #(
         .tpu_train_cycles          (tpu_train_cycles_internal),
 
         .uart_packet_mode          (uart_packet_mode),
-        .uart_packet_param         (uart_packet_param)
+        .uart_packet_param         (uart_packet_param),
+        .uart_slot_base            (uart_slot_base)
 
     );
 
@@ -588,6 +592,7 @@ module rv32i_cpu #(
         .train_target_class        (tpu_train_target_class),
         .train_use_cpu_delta       (tpu_train_use_cpu_delta),
         .train_round_mode          (tpu_train_round_mode),
+        .train_l2_enable           (tpu_train_l2_enable),
         .train_out_lr_shift        (tpu_train_out_lr_shift),
         .train_hid_lr_shift        (tpu_train_hid_lr_shift),
         .train_err_shift           (tpu_train_err_shift),

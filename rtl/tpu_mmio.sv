@@ -31,11 +31,17 @@
 //                               Bits [20:16] = err_shift
 //                               Bit  24      = round_mode (0=det, 1=LFSR)
 //                               Bit  25      = use_cpu_delta (0=HW, 1=CPU)
+//                               Bit  26      = l2_enable (1=stochastic L2 decay)
 //   0x10000418              : TRAIN CYCLES (LW)
 //   0x1000041C              : UART PACKET INFO (LW)
-//                               Bits [4:0] = packet target_class
-//                               Bits [7:5] = packet lr_preset
-//                               Bits [9:8] = packet_mode (0=pred, 1=train, 2=init)
+//                               Bits [4:0]   = packet target_class
+//                               Bits [7:5]   = packet lr_preset
+//                               Bits [10:8]  = packet_mode
+//                                                0 = Predict
+//                                                1 = Train + Re-Infer
+//                                                2 = Blank-Slate Random Init
+//                                                3 = Fast Bulk Train (Single-Forward)
+//                               Bits [31:16] = Ping-Pong RAM slot base address
 //   0x10000420 - 0x1000049C : CLASS SCORES / CPU DELTA_O[0:31]
 //                               Address = 0x10000420 + 4 * class_idx
 //                               LW -> sign-extended 32-bit output_scores[k]
@@ -82,6 +88,7 @@ module tpu_mmio (
     output logic [4:0]        tpu_train_target_class,
     output logic              tpu_train_use_cpu_delta,
     output logic              tpu_train_round_mode,
+    output logic              tpu_train_l2_enable,
     output logic [4:0]        tpu_train_out_lr_shift,
     output logic [4:0]        tpu_train_hid_lr_shift,
     output logic [4:0]        tpu_train_err_shift,
@@ -99,9 +106,10 @@ module tpu_mmio (
     input  logic              tpu_train_done       = 1'b0,
     input  logic [31:0]       tpu_train_cycles     = 32'd0,
 
-    // UART packet metadata inputs
-    input  logic [1:0]        uart_packet_mode     = 2'd0,
-    input  logic [7:0]        uart_packet_param    = 8'd0
+    // UART packet metadata & Ping-Pong slot base inputs
+    input  logic [2:0]        uart_packet_mode     = 3'd0,
+    input  logic [7:0]        uart_packet_param    = 8'd0,
+    input  logic [15:0]       uart_slot_base       = 16'h0000
 
 );
 
@@ -141,6 +149,7 @@ module tpu_mmio (
     logic [4:0] err_shift_reg;
     logic       round_mode_reg;
     logic       use_cpu_delta_reg;
+    logic       l2_enable_reg;
 
     assign tpu_train_target_class  = target_class_reg;
     assign tpu_train_out_lr_shift  = out_lr_shift_reg;
@@ -148,6 +157,7 @@ module tpu_mmio (
     assign tpu_train_err_shift     = err_shift_reg;
     assign tpu_train_round_mode    = round_mode_reg;
     assign tpu_train_use_cpu_delta = use_cpu_delta_reg;
+    assign tpu_train_l2_enable     = l2_enable_reg;
 
 
     //========================================================
@@ -271,6 +281,7 @@ module tpu_mmio (
             err_shift_reg     <= 5'd7;
             round_mode_reg    <= 1'b1; // Default LFSR stochastic enabled
             use_cpu_delta_reg <= 1'b0; // Default hardware Softmax+CE
+            l2_enable_reg     <= 1'b0; // Enabled via TRAIN_CONFIG[26]
         end else begin
 
             // Default one-cycle registered command pulses
@@ -308,6 +319,7 @@ module tpu_mmio (
                     err_shift_reg     <= write_data[20:16];
                     round_mode_reg    <= write_data[24];
                     use_cpu_delta_reg <= write_data[25];
+                    l2_enable_reg     <= write_data[26];
                 end
             end
 
@@ -373,7 +385,8 @@ module tpu_mmio (
 
                     TRAIN_CONFIG_REG: begin
                         read_data = {
-                            6'd0,
+                            5'd0,
+                            l2_enable_reg,
                             use_cpu_delta_reg,
                             round_mode_reg,
                             3'd0,
@@ -391,7 +404,8 @@ module tpu_mmio (
 
                     PACKET_INFO_REG: begin
                         read_data = {
-                            22'd0,
+                            uart_slot_base,
+                            5'd0,
                             uart_packet_mode,
                             uart_packet_param
                         };

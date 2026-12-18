@@ -94,6 +94,7 @@ module tpu_top #(
     input logic [4:0]         train_target_class     = 5'd0,
     input logic               train_use_cpu_delta    = 1'b0,
     input logic               train_round_mode       = 1'b0,
+    input logic               train_l2_enable        = 1'b0,
     input logic [4:0]         train_out_lr_shift     = 5'd12,
     input logic [4:0]         train_hid_lr_shift     = 5'd12,
     input logic [4:0]         train_err_shift        = 5'd7,
@@ -717,6 +718,7 @@ module tpu_top #(
         .target_class(train_target_class),
         .use_cpu_delta(train_use_cpu_delta),
         .round_mode(train_round_mode),
+        .l2_enable(train_l2_enable),
         .out_lr_shift(train_out_lr_shift),
         .hid_lr_shift(train_hid_lr_shift),
         .err_shift(train_err_shift),
@@ -915,7 +917,7 @@ module tpu_top #(
         .shift_address(output_shift_address),
         .shift_data(output_shift_data),
 
-        .output_zero_point(8'sd39),
+        .output_zero_point(scratch_mode_active ? 8'sd0 : 8'sd39),
         .relu_enable(1'b0),
 
         .result_valid(output_result_valid),
@@ -1226,7 +1228,7 @@ module tpu_top #(
 
         if (output_shift_read_enable)
             output_shift_data <= scratch_mode_active ?
-                -8'sd7 : output_shift_memory[output_shift_address];
+                -8'sd8 : output_shift_memory[output_shift_address];
 
 
         // ----------------------------------------------------

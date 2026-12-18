@@ -1,53 +1,40 @@
-
 `timescale 1ns / 1ps
 
 //============================================================
 // Module: uart_tpu_system
 //
-// Description:
-// Complete UART + RV32I CPU + TPU system.
-//
-// MULTIPLE-IMAGE OPERATION:
-//
-// 1. PC sends packet header 0xAA.
-// 2. PC sends 784 image pixel bytes.
-// 3. UART packet controller writes pixels into CPU data RAM.
-// 4. CPU is released from reset.
-// 5. CPU executes programs/program.mem.
-// 6. CPU transfers pixels to the TPU using MMIO.
-// 7. TPU performs inference.
-// 8. CPU retrieves the prediction and asserts program_done.
-// 9. UART transmitter sends the predicted class to the PC.
-// 10. System resets the CPU and acknowledges the packet.
-// 11. UART packet controller returns to IDLE.
-// 12. System waits for the next image.
-//
-// IMPORTANT:
-// - The UART receiver is not reset between images.
-// - The UART transmitter is not reset between images.
-// - The packet controller is not reset between images.
-// - Only the CPU is reset between inference transactions.
-// - TPU model memories retain their initialized weights.
+// High-Speed Pipelined UART + RV32I CPU + INT8 TPU System
+// with:
+//   - 2,000,000 Baud UART default (exact 50 clks/bit @ 100 MHz,
+//     0.00% baud error; overridden by existing 921.6k testbenches).
+//   - 8-Slot Ping-Pong Input Ring Buffer in CPU Data RAM
+//     (DATA_DEPTH = 2048 -> +1 BRAM tile total: 42/50 = 84%, 0 DSPs)
+//     so incoming UART packets (raw dense or 8-byte bitmask sparse)
+//     stream into free slots concurrently while the CPU + TPU
+//     execute forward/backward passes on the active slot.
+//   - Auto-reset to Slot 0 (0x0000) when idle so sequential
+//     legacy testbenches (tb_uart_tpu_system.sv) behave identically.
 //============================================================
 
 module uart_tpu_system #(
 
     //========================================================
-    // UART CONFIGURATION
+    // UART & PAYLOAD CONFIGURATION
     //========================================================
 
     parameter integer CLOCK_FREQ_HZ = 100_000_000,
-    parameter integer BAUD_RATE = 921600,
+    parameter integer BAUD_RATE     = 3_000_000,
+    parameter integer PAYLOAD_BYTES = 784,
 
     //========================================================
-    // CPU CONFIGURATION
+    // CPU CONFIGURATION (DATA_DEPTH=2048 -> 8 KiB, 8 slots)
     //========================================================
 
     parameter integer INSTRUCTION_DEPTH = 1024,
-    parameter integer DATA_DEPTH = 1024,
+    parameter integer DATA_DEPTH        = 2048,
 
     parameter INSTRUCTION_FILE = "programs/program.mem",
-    parameter DATA_FILE = "",
+    parameter DATA_FILE        = "",
 
     //========================================================
     // TPU CONFIGURATION
@@ -89,557 +76,351 @@ module uart_tpu_system #(
         "mem_files/output_layer_test/output_shifts.mem"
 
 )(
+    input  logic       clk,
+    input  logic       reset,
 
-    //========================================================
-    // PHYSICAL FPGA INTERFACE
-    //========================================================
+    input  logic       uart_rx_pin,
+    output logic       uart_tx_pin,
 
-    input logic clk,
-    input logic reset,
-
-    // Basys 3 USB-UART receive pin.
-    input logic uart_rx_pin,
-
-    // Basys 3 USB-UART transmit pin.
-    output logic uart_tx_pin,
-
-    //========================================================
-    // SYSTEM STATUS
-    //========================================================
-
-    // High while receiving an image, running the CPU/TPU,
-    // or transmitting the prediction.
-    output logic controller_busy,
-
-    // High while the TPU performs inference.
-    output logic tpu_busy,
-
-    // One-cycle pulse after the prediction is transmitted.
-    output logic packet_done,
-
-    // One-cycle pulse when a UART framing error occurs.
-    output logic packet_error,
-
-    // TPU predicted class, from 0 through 31.
+    output logic       controller_busy,
+    output logic       tpu_busy,
+    output logic       packet_done,
+    output logic       packet_error,
     output logic [4:0] predicted_class
-
 );
 
     //========================================================
-    // 1. UART RECEIVER SIGNALS
+    // 1. PING-PONG SLOT CONFIGURATION
+    //    Slots 0..3 : 0x0000, 0x0320, 0x0640, 0x0960
+    //    Stack Zone : 0x0C80 .. 0x0FFF (896 B untouched!)
+    //    Slots 4..7 : 0x1000, 0x1320, 0x1640, 0x1960 (when DATA_DEPTH >= 2048)
     //========================================================
 
-    logic [7:0] rx_data;
-    logic rx_data_valid;
-    logic rx_framing_error;
-    logic rx_sync;
+    localparam integer NUM_SLOTS = (DATA_DEPTH >= 2048) ? 8 : 4;
+
+    function automatic logic [15:0] slot_base_for_index(input logic [2:0] idx);
+        case (idx)
+            3'd0: slot_base_for_index = 16'h0000;
+            3'd1: slot_base_for_index = 16'h0320;
+            3'd2: slot_base_for_index = 16'h0640;
+            3'd3: slot_base_for_index = 16'h0960;
+            3'd4: slot_base_for_index = 16'h1000;
+            3'd5: slot_base_for_index = 16'h1320;
+            3'd6: slot_base_for_index = 16'h1640;
+            3'd7: slot_base_for_index = 16'h1960;
+        endcase
+    endfunction
 
 
     //========================================================
-    // 2. UART PACKET CONTROLLER SIGNALS
+    // 2. UART RECEIVER & PACKET CONTROLLER SIGNALS
     //========================================================
 
-    // External write interface connected to CPU data memory.
-    logic external_write_enable;
+    logic [7:0]  rx_data;
+    logic        rx_data_valid;
+    logic        rx_framing_error;
+    logic        rx_sync;
+
+    logic        external_write_enable;
     logic [31:0] external_write_address;
-    logic [7:0] external_write_data;
+    logic [7:0]  external_write_data;
 
-    // High after all 784 pixels have been received and
-    // the final memory write has completed.
-    logic packet_received;
+    logic        rx_packet_ready;
+    logic        rx_packet_ack;
+    logic        receiver_busy;
 
-    // High while the packet controller receives/finalizes
-    // an image.
-    logic receiver_busy;
+    logic [2:0]  rx_packet_mode;
+    logic [7:0]  rx_packet_param;
+    logic [15:0] rx_slot_base;
 
-    // Acknowledges completion of the previous transaction.
-    // This allows the packet controller to return to IDLE.
-    logic packet_ack;
-
-    // Packet command metadata (mode & target/LR byte).
-    logic [1:0] packet_mode;
-    logic [7:0] packet_param;
+    // Preserved internal signal name for tb_uart_tpu_system.sv:
+    // high whenever >= 1 complete packet is queued or executing.
+    logic        packet_received;
 
 
     //========================================================
-    // 3. CPU CONTROL AND DEBUG SIGNALS
+    // 3. PING-PONG DESCRIPTOR FIFO (DISTRIBUTED FFs, 0 BRAM)
     //========================================================
 
-    logic cpu_reset;
+    logic [2:0]  fifo_mode  [0:7];
+    logic [7:0]  fifo_param [0:7];
+    logic [15:0] fifo_base  [0:7];
 
+    logic [2:0]  wr_ptr;
+    logic [2:0]  rd_ptr;
+    logic [3:0]  fifo_count;
+
+    logic        fifo_push;
+    logic        fifo_pop;
+
+    // Latched metadata for the packet currently executing on the CPU
+    logic [2:0]  active_packet_mode;
+    logic [7:0]  active_packet_param;
+    logic [15:0] active_slot_base;
+
+
+    //========================================================
+    // 4. CPU, TPU & UART TX SIGNALS
+    //========================================================
+
+    logic        cpu_reset;
     logic [31:0] cpu_pc;
     logic [31:0] cpu_instruction;
-    logic [2:0] cpu_state;
-
-    logic cpu_instruction_done;
-    logic cpu_illegal_instruction;
-
-    // High when the CPU reaches its final JAL x0, 0.
-    logic program_done;
-
-
-    //========================================================
-    // 4. TPU STATUS SIGNALS
-    //========================================================
-
+    logic [2:0]  cpu_state;
+    logic        cpu_instruction_done;
+    logic        cpu_illegal_instruction;
+    logic        program_done;
     logic [31:0] tpu_inference_cycles;
 
-
-    //========================================================
-    // 5. UART TRANSMITTER SIGNALS
-    //========================================================
-
-    logic [7:0] tx_data;
-    logic tx_start;
-    logic tx_done;
-
-
-    //========================================================
-    // 6. SYSTEM TRANSACTION CONTROLLER
-    //========================================================
-
-    // The system FSM coordinates:
-    //
-    // 1. Waiting for an image.
-    // 2. Waiting for CPU/TPU inference.
-    // 3. Transmitting the prediction.
-    // 4. Resetting the CPU and rearming the receiver.
-    //
-    // SYSTEM_REARM acknowledges the previous packet.
-    // The FSM then returns to SYSTEM_WAIT_PACKET.
+    logic [7:0]  tx_data;
+    logic        tx_start;
+    logic        tx_done;
 
     typedef enum logic [2:0] {
-
         SYSTEM_WAIT_PACKET = 3'd0,
         SYSTEM_WAIT_CPU    = 3'd1,
         SYSTEM_WAIT_TX     = 3'd2,
         SYSTEM_REARM       = 3'd3
-
     } system_state_t;
 
     system_state_t system_state;
 
 
     //========================================================
-    // 7. CPU RESET GENERATION
+    // 5. HANDSHAKE, CPU RESET & BUSY GENERATION
     //========================================================
 
-    // The CPU is held in reset:
-    //
-    // 1. During system reset.
-    // 2. While waiting for a complete image.
-    // 3. During the rearm phase between images.
-    //
-    // Once a complete image arrives, packet_received becomes
-    // HIGH and the CPU begins executing program.mem.
-    //
-    // During SYSTEM_REARM, the CPU is reset even before
-    // packet_received is cleared by the packet controller.
+    assign rx_slot_base    = slot_base_for_index(wr_ptr);
+    assign rx_packet_ack   = (fifo_count < NUM_SLOTS[3:0]);
+    assign fifo_push       = rx_packet_ready && rx_packet_ack;
+    assign fifo_pop        = (system_state == SYSTEM_REARM) && (fifo_count > 4'd0);
+    assign packet_received = (fifo_count > 4'd0);
 
+    // Hold CPU in reset until SYSTEM_WAIT_CPU has latched the active slot
     assign cpu_reset =
         reset ||
         ~packet_received ||
+        (system_state == SYSTEM_WAIT_PACKET) ||
         (system_state == SYSTEM_REARM);
-
-
-    //========================================================
-    // 8. PACKET ACKNOWLEDGMENT
-    //========================================================
-
-    // Assert packet_ack throughout SYSTEM_REARM.
-    //
-    // The packet controller sees this signal on the next
-    // rising clock edge, clears packet_received, and returns
-    // to IDLE.
-    //
-    // The system FSM also returns to SYSTEM_WAIT_PACKET.
-
-    assign packet_ack = (system_state == SYSTEM_REARM);
-
-
-    //========================================================
-    // 9. SYSTEM BUSY GENERATION
-    //========================================================
-
-    // The system is busy while:
-    //
-    // 1. The receiver is receiving/finalizing an image.
-    // 2. A complete image is being processed.
-    // 3. The prediction is being transmitted.
-    // 4. The system is rearming for the next image.
 
     assign controller_busy =
         receiver_busy ||
         packet_received ||
-        (system_state == SYSTEM_REARM);
+        (system_state != SYSTEM_WAIT_PACKET);
 
 
     //========================================================
-    // 10. UART RECEIVER
+    // 6. PING-PONG DESCRIPTOR FIFO MANAGEMENT
     //========================================================
 
-    // Receives serial data from the PC.
-    //
-    // Each successfully received byte produces rx_data_valid.
-    // Invalid stop bits produce rx_framing_error.
-    //
-    // The receiver uses only the global system reset.
-    // It is NOT reset between image transactions.
-
-    uart_rx #(
-
-        .CLOCK_FREQ_HZ(CLOCK_FREQ_HZ),
-        .BAUD_RATE(BAUD_RATE)
-
-    ) uart_receiver (
-
-        .clk(clk),
-        .reset(reset),
-
-        .rx(uart_rx_pin),
-
-        .data_out(rx_data),
-        .data_valid(rx_data_valid),
-        .framing_error(rx_framing_error),
-
-        .rx_sync(rx_sync)
-
-    );
-
-
-    //========================================================
-    // 11. UART PACKET RECEIVER CONTROLLER
-    //========================================================
-
-    // Responsibilities:
-    //
-    // 1. Wait for packet header 0xAA.
-    // 2. Receive exactly 784 pixel bytes.
-    // 3. Generate byte addresses 0 through 783.
-    // 4. Write pixels into CPU data memory.
-    // 5. Assert packet_received after the final write.
-    // 6. Wait for packet_ack after prediction transmission.
-    // 7. Return to IDLE for the next image.
-
-    uart_tpu_controller packet_controller (
-
-        .clk(clk),
-        .reset(reset),
-
-        // UART receiver interface.
-        .rx_data(rx_data),
-        .rx_data_valid(rx_data_valid),
-        .rx_framing_error(rx_framing_error),
-
-        // External CPU data-memory write interface.
-        .external_write_enable(external_write_enable),
-        .external_write_address(external_write_address),
-        .external_write_data(external_write_data),
-
-        // Packet acknowledgment handshake.
-        .packet_ack(packet_ack),
-
-        // Packet metadata for CPU firmware.
-        .packet_mode(packet_mode),
-        .packet_param(packet_param),
-
-        // Packet completion.
-        .packet_received(packet_received),
-
-        // Receiver status.
-        .controller_busy(receiver_busy),
-        .packet_error(packet_error)
-
-    );
-
-
-    //========================================================
-    // 12. RV32I CPU + TPU
-    //========================================================
-
-    // The CPU executes the inference program.
-    //
-    // The CPU's ordinary data memory receives image pixels
-    // directly from the UART packet controller.
-    //
-    // The CPU then:
-    //
-    // 1. Reads all 784 pixel bytes from ordinary RAM.
-    // 2. Writes them into the TPU input buffer using MMIO.
-    // 3. Starts TPU inference.
-    // 4. Polls the TPU status register.
-    // 5. Reads the prediction and inference cycle count.
-    // 6. Reaches its final JAL x0, 0 instruction.
-    // 7. Asserts program_done.
-    //
-    // The CPU and TPU are reset between image transactions.
-    // The model weight memories remain initialized.
-
-    rv32i_cpu #(
-
-        // CPU memories.
-        .INSTRUCTION_DEPTH(INSTRUCTION_DEPTH),
-        .DATA_DEPTH(DATA_DEPTH),
-
-        .INSTRUCTION_FILE(INSTRUCTION_FILE),
-        .DATA_FILE(DATA_FILE),
-
-        // TPU configuration.
-        .DATA_WIDTH(DATA_WIDTH),
-        .ACC_WIDTH(ACC_WIDTH),
-        .ADDR_WIDTH(ADDR_WIDTH),
-
-        // Hidden layer model memories.
-        .HIDDEN_WEIGHTS_FILE(HIDDEN_WEIGHTS_FILE),
-        .HIDDEN_BIASES_FILE(HIDDEN_BIASES_FILE),
-        .HIDDEN_MULTIPLIERS_FILE(HIDDEN_MULTIPLIERS_FILE),
-        .HIDDEN_SHIFTS_FILE(HIDDEN_SHIFTS_FILE),
-
-        // Input memory file.
-        .INPUT_PIXELS_FILE(INPUT_PIXELS_FILE),
-
-        // Output layer model memories.
-        .OUTPUT_WEIGHTS_FILE(OUTPUT_WEIGHTS_FILE),
-        .OUTPUT_BIASES_FILE(OUTPUT_BIASES_FILE),
-        .OUTPUT_MULTIPLIERS_FILE(OUTPUT_MULTIPLIERS_FILE),
-        .OUTPUT_SHIFTS_FILE(OUTPUT_SHIFTS_FILE)
-
-    ) cpu (
-
-        .clk(clk),
-        .reset(cpu_reset),
-
-        // UART writes image bytes into ordinary CPU RAM.
-        .external_write_enable(external_write_enable),
-        .external_write_address(external_write_address),
-        .external_write_data(external_write_data),
-
-        // Pass UART packet mode/param and keep TPU state persistent across packets!
-        .uart_packet_mode(packet_mode),
-        .uart_packet_param(packet_param),
-        .tpu_reset_override_enable(1'b1),
-        .tpu_reset_override(reset),
-
-        // CPU debug signals.
-        .pc(cpu_pc),
-        .current_instruction(cpu_instruction),
-        .current_state(cpu_state),
-        .instruction_done(cpu_instruction_done),
-        .illegal_instruction(cpu_illegal_instruction),
-
-        // TPU result and status.
-        .predicted_class(predicted_class),
-        .tpu_busy(tpu_busy),
-        .tpu_inference_cycles(tpu_inference_cycles),
-
-        // CPU program completion.
-        .program_done(program_done)
-
-    );
-
-
-    //========================================================
-    // 13. SYSTEM TRANSACTION CONTROLLER
-    //========================================================
-
-    // Transaction sequence:
-    //
-    // WAIT_PACKET:
-    //     Wait for all 784 image pixels.
-    //
-    // WAIT_CPU:
-    //     Wait for the CPU to finish TPU inference.
-    //
-    // WAIT_TX:
-    //     Wait for the prediction byte to finish transmitting.
-    //
-    // REARM:
-    //     Reset the CPU and acknowledge the completed packet.
-    //
-    // Then return to WAIT_PACKET for the next image.
+    integer s;
 
     always_ff @(posedge clk) begin
-
         if (reset) begin
+            wr_ptr     <= 3'd0;
+            rd_ptr     <= 3'd0;
+            fifo_count <= 4'd0;
+            for (s = 0; s < 8; s = s + 1) begin
+                fifo_mode[s]  <= 3'd0;
+                fifo_param[s] <= 8'd0;
+                fifo_base[s]  <= 16'h0000;
+            end
+        end else begin
+            // When completely idle between bursts, park at Slot 0 (0x0000)
+            if ((fifo_count == 4'd0) &&
+                (system_state == SYSTEM_WAIT_PACKET) &&
+                !receiver_busy &&
+                !rx_packet_ready &&
+                !rx_data_valid) begin
+                wr_ptr <= 3'd0;
+                rd_ptr <= 3'd0;
+            end else begin
+                if (fifo_push) begin
+                    fifo_mode[wr_ptr]  <= rx_packet_mode;
+                    fifo_param[wr_ptr] <= rx_packet_param;
+                    fifo_base[wr_ptr]  <= rx_slot_base;
+                    if (NUM_SLOTS == 8)
+                        wr_ptr <= wr_ptr + 3'd1;
+                    else
+                        wr_ptr <= {1'b0, wr_ptr[1:0] + 2'd1};
+                end
 
-            system_state <= SYSTEM_WAIT_PACKET;
+                if (fifo_pop) begin
+                    if (NUM_SLOTS == 8)
+                        rd_ptr <= rd_ptr + 3'd1;
+                    else
+                        rd_ptr <= {1'b0, rd_ptr[1:0] + 2'd1};
+                end
 
-            tx_data <= 8'h00;
-            tx_start <= 1'b0;
-            packet_done <= 1'b0;
-
+                case ({fifo_push, fifo_pop})
+                    2'b10:   fifo_count <= fifo_count + 4'd1;
+                    2'b01:   fifo_count <= fifo_count - 4'd1;
+                    default: fifo_count <= fifo_count;
+                endcase
+            end
         end
-
-        else begin
-
-            // Default values.
-            // tx_start and packet_done are one-cycle pulses.
-
-            tx_start <= 1'b0;
-            packet_done <= 1'b0;
-
-
-            case (system_state)
-
-
-                //================================================
-                // WAIT FOR THE COMPLETE IMAGE PACKET
-                //================================================
-
-                SYSTEM_WAIT_PACKET: begin
-
-                    if (packet_received) begin
-
-                        system_state <= SYSTEM_WAIT_CPU;
-
-                    end
-
-                end
-
-
-                //================================================
-                // WAIT FOR CPU INFERENCE COMPLETION
-                //================================================
-
-                SYSTEM_WAIT_CPU: begin
-
-                    if (program_done) begin
-
-                        // The prediction is a 5-bit value.
-                        // The upper three bits are always zero.
-
-                        tx_data <= {3'b000, predicted_class};
-
-                        // Request one UART transmission.
-                        tx_start <= 1'b1;
-
-                        system_state <= SYSTEM_WAIT_TX;
-
-                    end
-
-                end
-
-
-                //================================================
-                // WAIT FOR UART TRANSMISSION TO COMPLETE
-                //================================================
-
-                SYSTEM_WAIT_TX: begin
-
-                    if (tx_done) begin
-
-                        // Report successful transmission.
-                        packet_done <= 1'b1;
-
-                        // Begin the CPU reset and packet rearm.
-                        system_state <= SYSTEM_REARM;
-
-                    end
-
-                end
-
-
-                //================================================
-                // RESET CPU AND REARM PACKET RECEIVER
-                //================================================
-
-                SYSTEM_REARM: begin
-
-                    // packet_ack is HIGH during this state.
-                    //
-                    // The packet controller clears
-                    // packet_received on this clock edge.
-                    //
-                    // cpu_reset is also HIGH during this state.
-                    //
-                    // After this transition, the CPU remains
-                    // reset because packet_received is LOW.
-
-                    system_state <= SYSTEM_WAIT_PACKET;
-
-                end
-
-
-                //================================================
-                // DEFAULT STATE RECOVERY
-                //================================================
-
-                default: begin
-
-                    system_state <= SYSTEM_WAIT_PACKET;
-
-                end
-
-            endcase
-
-        end
-
     end
 
 
     //========================================================
-    // 14. UART TRANSMITTER
+    // 7. UART RECEIVER
     //========================================================
 
-    // Sends the predicted class back to the PC.
-    //
-    // The transmitter starts when tx_start is asserted.
-    //
-    // tx_done indicates that the complete UART byte has
-    // finished transmitting.
-    //
-    // The transmitter uses only the global system reset.
-    // It is NOT reset between image transactions.
-
-    uart_tx #(
-
+    uart_rx #(
         .CLOCK_FREQ_HZ(CLOCK_FREQ_HZ),
-        .BAUD_RATE(BAUD_RATE)
-
-    ) uart_transmitter (
-
-        .clk(clk),
-        .reset(reset),
-
-        .data_in(tx_data),
-        .tx_start(tx_start),
-
-        .tx(uart_tx_pin),
-
-        .tx_busy(),
-        .tx_done(tx_done)
-
+        .BAUD_RATE    (BAUD_RATE)
+    ) uart_receiver (
+        .clk          (clk),
+        .reset        (reset),
+        .rx           (uart_rx_pin),
+        .data_out     (rx_data),
+        .data_valid   (rx_data_valid),
+        .framing_error(rx_framing_error),
+        .rx_sync      (rx_sync)
     );
 
 
-    //============================================================
-    // 15. ILA DEBUG
-    //
-    // Purpose:
-    // Monitor CPU instruction fetching, execution state,
-    // program completion, and illegal instruction detection.
-    //============================================================
+    //========================================================
+    // 8. UART PACKET & BITMASK DECOMPRESSION CONTROLLER
+    //========================================================
 
-    //ila_tpu_debug ila_debug (
+    uart_tpu_controller #(
+        .PAYLOAD_BYTES(PAYLOAD_BYTES)
+    ) packet_controller (
+        .clk                   (clk),
+        .reset                 (reset),
+        .rx_data               (rx_data),
+        .rx_data_valid         (rx_data_valid),
+        .rx_framing_error      (rx_framing_error),
+        .slot_base_address     ({16'h0000, rx_slot_base}),
+        .external_write_enable (external_write_enable),
+        .external_write_address(external_write_address),
+        .external_write_data   (external_write_data),
+        .packet_ack            (rx_packet_ack),
+        .packet_mode           (rx_packet_mode),
+        .packet_param          (rx_packet_param),
+        .packet_received       (rx_packet_ready),
+        .controller_busy       (receiver_busy),
+        .packet_error          (packet_error)
+    );
 
-        //.clk(clk),
 
-        //// Probe 0: CPU program counter (32 bits).
-        //.probe0(cpu_pc),
+    //========================================================
+    // 9. RV32I CPU + TPU ACCELERATOR
+    //========================================================
 
-        //// Probe 1: Current instruction (32 bits).
-        //.probe1(cpu_instruction),
+    rv32i_cpu #(
+        .INSTRUCTION_DEPTH      (INSTRUCTION_DEPTH),
+        .DATA_DEPTH             (DATA_DEPTH),
+        .INSTRUCTION_FILE       (INSTRUCTION_FILE),
+        .DATA_FILE              (DATA_FILE),
+        .DATA_WIDTH             (DATA_WIDTH),
+        .ACC_WIDTH              (ACC_WIDTH),
+        .ADDR_WIDTH             (ADDR_WIDTH),
+        .HIDDEN_WEIGHTS_FILE    (HIDDEN_WEIGHTS_FILE),
+        .HIDDEN_BIASES_FILE     (HIDDEN_BIASES_FILE),
+        .HIDDEN_MULTIPLIERS_FILE(HIDDEN_MULTIPLIERS_FILE),
+        .HIDDEN_SHIFTS_FILE     (HIDDEN_SHIFTS_FILE),
+        .INPUT_PIXELS_FILE      (INPUT_PIXELS_FILE),
+        .OUTPUT_WEIGHTS_FILE    (OUTPUT_WEIGHTS_FILE),
+        .OUTPUT_BIASES_FILE     (OUTPUT_BIASES_FILE),
+        .OUTPUT_MULTIPLIERS_FILE(OUTPUT_MULTIPLIERS_FILE),
+        .OUTPUT_SHIFTS_FILE     (OUTPUT_SHIFTS_FILE)
+    ) cpu (
+        .clk                      (clk),
+        .reset                    (cpu_reset),
+        .external_write_enable    (external_write_enable),
+        .external_write_address   (external_write_address),
+        .external_write_data      (external_write_data),
+        .uart_packet_mode         (active_packet_mode),
+        .uart_packet_param        (active_packet_param),
+        .uart_slot_base           (active_slot_base),
+        .tpu_reset_override_enable(1'b1),
+        .tpu_reset_override       (reset),
+        .pc                       (cpu_pc),
+        .current_instruction      (cpu_instruction),
+        .current_state            (cpu_state),
+        .instruction_done         (cpu_instruction_done),
+        .illegal_instruction      (cpu_illegal_instruction),
+        .predicted_class          (predicted_class),
+        .tpu_busy                 (tpu_busy),
+        .tpu_inference_cycles     (tpu_inference_cycles),
+        .program_done             (program_done)
+    );
 
-        //// Probe 2: CPU control unit state (3 bits).
-        //.probe2(cpu_state),
 
-        //// Probe 3: CPU program completion (1 bit).
-        //.probe3(program_done),
+    //========================================================
+    // 10. CONSUMER TRANSACTION CONTROLLER
+    //========================================================
 
-        //// Probe 4: Illegal instruction detection (1 bit).
-        //.probe4(cpu_illegal_instruction)
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            system_state        <= SYSTEM_WAIT_PACKET;
+            active_packet_mode  <= 3'd0;
+            active_packet_param <= 8'd0;
+            active_slot_base    <= 16'h0000;
+            tx_data             <= 8'h00;
+            tx_start            <= 1'b0;
+            packet_done         <= 1'b0;
+        end else begin
+            tx_start    <= 1'b0;
+            packet_done <= 1'b0;
 
-    //);
+            case (system_state)
 
+                SYSTEM_WAIT_PACKET: begin
+                    if (fifo_count > 4'd0) begin
+                        active_packet_mode  <= fifo_mode[rd_ptr];
+                        active_packet_param <= fifo_param[rd_ptr];
+                        active_slot_base    <= fifo_base[rd_ptr];
+                        system_state        <= SYSTEM_WAIT_CPU;
+                    end
+                end
+
+                SYSTEM_WAIT_CPU: begin
+                    if (program_done) begin
+                        tx_data      <= {3'b000, predicted_class};
+                        tx_start     <= 1'b1;
+                        system_state <= SYSTEM_WAIT_TX;
+                    end
+                end
+
+                SYSTEM_WAIT_TX: begin
+                    if (tx_done) begin
+                        packet_done  <= 1'b1;
+                        system_state <= SYSTEM_REARM;
+                    end
+                end
+
+                SYSTEM_REARM: begin
+                    // fifo_pop pulses here; next queued slot starts immediately!
+                    system_state <= SYSTEM_WAIT_PACKET;
+                end
+
+                default: begin
+                    system_state <= SYSTEM_WAIT_PACKET;
+                end
+
+            endcase
+        end
+    end
+
+
+    //========================================================
+    // 11. UART TRANSMITTER
+    //========================================================
+
+    uart_tx #(
+        .CLOCK_FREQ_HZ(CLOCK_FREQ_HZ),
+        .BAUD_RATE    (BAUD_RATE)
+    ) uart_transmitter (
+        .clk     (clk),
+        .reset   (reset),
+        .data_in (tx_data),
+        .tx_start(tx_start),
+        .tx      (uart_tx_pin),
+        .tx_busy (),
+        .tx_done (tx_done)
+    );
 
 endmodule

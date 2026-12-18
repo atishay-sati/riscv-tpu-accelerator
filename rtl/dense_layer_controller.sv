@@ -147,12 +147,22 @@ module dense_layer_controller #(
     logic [ADDR_WIDTH-1:0] neuron_group_count;
 
     // ========================================================
-    // COUNTERS
+    // COUNTERS & ZERO-TILE SPARSITY MASK
     // ========================================================
 
     logic [6:0] load_count;
     logic [3:0] output_count;
     logic [2:0] requantize_count;
+
+    // Tracks whether any of the 8 activations in the current tile is non-zero,
+    // and caches all-zero tile flags from neuron group 0 (up to 128 tiles =
+    // 1,024 features) so groups 1..N skip zero tiles in 1 clock cycle!
+    logic         act_tile_nonzero;
+    logic [127:0] tile_zero_mask_reg;
+    logic [7:0]   clamped_act_comb;
+
+    assign clamped_act_comb =
+        ((feature_base + load_count) < features_reg) ? activation_data : 8'd0;
 
     // ========================================================
     // LOCAL TILE STORAGE
@@ -358,6 +368,8 @@ module dense_layer_controller #(
             load_count <= 0;
             output_count <= 0;
             requantize_count <= 0;
+            act_tile_nonzero <= 1'b0;
+            tile_zero_mask_reg <= 128'd0;
 
             for (i = 0; i < 8; i = i + 1) begin
 
@@ -432,6 +444,8 @@ module dense_layer_controller #(
                         load_count <= 0;
                         output_count <= 0;
                         requantize_count <= 0;
+                        act_tile_nonzero <= 1'b0;
+                        tile_zero_mask_reg <= 128'd0;
 
                         busy <= 1;
 
@@ -507,16 +521,41 @@ module dense_layer_controller #(
                 end
 
                 // =============================================
-                // LOAD ACTIVATION ADDRESS
+                // LOAD ACTIVATION ADDRESS (WITH 1-CYCLE ZERO SKIP)
                 // =============================================
 
                 LOAD_ACT_ADDR: begin
 
-                    activation_read_enable <= 1;
+                    if ((load_count == 7'd0) &&
+                        (neuron_group_count != 0) &&
+                        (feature_tile_count < 32'd128) &&
+                        tile_zero_mask_reg[feature_tile_count[6:0]]) begin
 
-                    activation_address <= feature_base + load_count;
+                        // Group 0 already proved all 8 activations in this tile
+                        // are zero -> skip all 71 tile cycles in 1 clock!
+                        if (feature_tile_count + 1 < feature_tiles) begin
+                            feature_tile_count <= feature_tile_count + 1;
+                            feature_base       <= feature_base + 8;
+                            load_count         <= 0;
+                            act_tile_nonzero   <= 1'b0;
+                            state              <= LOAD_ACT_ADDR;
+                        end else begin
+                            requantize_count <= 0;
+                            state            <= REQUANTIZE;
+                        end
 
-                    state <= LOAD_ACT_WAIT;
+                    end else begin
+
+                        if (load_count == 7'd0)
+                            act_tile_nonzero <= 1'b0;
+
+                        activation_read_enable <= 1;
+
+                        activation_address <= feature_base + load_count;
+
+                        state <= LOAD_ACT_WAIT;
+
+                    end
 
                 end
 
@@ -527,22 +566,44 @@ module dense_layer_controller #(
                 end
 
                 // =============================================
-                // SAVE ACTIVATION
+                // SAVE ACTIVATION & SKIP ZERO TILES
                 // =============================================
 
                 LOAD_ACT_SAVE: begin
 
-                    if ((feature_base + load_count) < features_reg)
-                        activation_tile[load_count] <= activation_data;
+                    activation_tile[load_count] <= clamped_act_comb;
 
-                    else
-                        activation_tile[load_count] <= 0;
+                    if (clamped_act_comb != 8'd0)
+                        act_tile_nonzero <= 1'b1;
 
                     if (load_count == 7) begin
 
                         load_count <= 0;
 
-                        state <= LOAD_W_ADDR;
+                        if (!(act_tile_nonzero || (clamped_act_comb != 8'd0))) begin
+
+                            // Record zero-tile flag during group 0 for groups 1..N
+                            if ((neuron_group_count == 0) &&
+                                (feature_tile_count < 32'd128)) begin
+                                tile_zero_mask_reg[feature_tile_count[6:0]] <= 1'b1;
+                            end
+
+                            // W * 0 == 0 -> skip weight read & systolic array!
+                            if (feature_tile_count + 1 < feature_tiles) begin
+                                feature_tile_count <= feature_tile_count + 1;
+                                feature_base       <= feature_base + 8;
+                                act_tile_nonzero   <= 1'b0;
+                                state              <= LOAD_ACT_ADDR;
+                            end else begin
+                                requantize_count <= 0;
+                                state            <= REQUANTIZE;
+                            end
+
+                        end else begin
+
+                            state <= LOAD_W_ADDR;
+
+                        end
 
                     end
 

@@ -169,6 +169,15 @@ foreach prog_mem [glob -nocomplain -directory [file join $project_dir "programs"
     file copy -force $prog_mem $dest_program_dir
 }
 
+# Also keep xsim's simulation programs/ directory in sync if present.
+set xsim_prog_dir [file join $project_dir "TPU_Integration.sim" "sim_1" "behav" "xsim" "programs"]
+if {[file isdirectory [file dirname $xsim_prog_dir]]} {
+    file mkdir $xsim_prog_dir
+    foreach prog_mem [glob -nocomplain -directory [file join $project_dir "programs"] *.mem] {
+        file copy -force $prog_mem $xsim_prog_dir
+    }
+}
+
 # Expected destination file.
 set dest_program_file [file join $dest_program_dir "program.mem"]
 

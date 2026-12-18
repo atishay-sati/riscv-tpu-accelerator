@@ -3,23 +3,14 @@
 /* ============================================================
  * File: program.c
  *
- * Unified RV32I C Firmware for the Basys 3 TPU Accelerator.
- * Compiled with riscv64-unknown-elf-gcc (-march=rv32i -mabi=ilp32).
- *
- * Handles all three UART packet commands automatically:
- *   - Mode 0 (0xAA + 784 pixels):
- *       Standard INT8 forward inference -> returns predicted_class.
- *   - Mode 1 (0xBB + param_byte + 784 pixels):
- *       On-chip SGD training step (Forward -> Hardware Backprop
- *       toward target_class with selectable LR preset -> Re-infer
- *       so UART returns the updated post-training prediction).
- *   - Mode 2 (0xCC):
- *       Hardware zero-mean random weight & zero-bias initialization
- *       (wipes pre-trained weights in 1.05 ms to train from scratch!).
+ * Unified RV32I C Firmware for the Basys 3 TPU Accelerator:
+ *   - 8-Slot Ping-Pong Input Ring Buffer DMA
+ *   - Single-Forward Fast Bulk Training (0xAB / 0xBD)
+ *   - Full 8-Preset Learning-Rate Ladder (presets 0..7:
+ *     shifts 10/11 down to 17/18) + Hardware Stochastic L2
+ *     Weight Regularization (TRAIN_CONFIG bit 26)
  * ============================================================ */
 
-/* Memory-Mapped TPU Addresses */
-#define CPU_IMAGE_BASE      0x00000000u
 #define TPU_PIXEL_BASE      0x10000000u
 
 #define TPU_CONTROL         0x10000400u
@@ -44,23 +35,29 @@
 #define PKT_MODE_PREDICT    0u
 #define PKT_MODE_TRAIN      1u
 #define PKT_MODE_RAND_INIT  2u
+#define PKT_MODE_FAST_TRAIN 3u
 
-/* Learning-rate presets (bit 24 = 24-bit LFSR stochastic rounding ON) */
-#define CFG_LR_DEFAULT_FT   0x01070D0Cu  /* out_sh=12, hid_sh=13, err_sh=7 */
-#define CFG_LR_FAST_SCRATCH 0x01060B0Au  /* out_sh=10, hid_sh=11, err_sh=6 */
-#define CFG_LR_MED_SCRATCH  0x01060C0Bu  /* out_sh=11, hid_sh=12, err_sh=6 */
-#define CFG_LR_GENTLE_FT    0x01070E0Du  /* out_sh=13, hid_sh=14, err_sh=7 */
+/* Config flags: bit 24 = LFSR stochastic rounding, bit 26 = L2 decay */
+#define CFG_FLAG_STOCH      0x01000000u
+#define CFG_FLAG_L2_DECAY   0x04000000u
 
 #define IMAGE_SIZE          784u
 
-static inline void copy_image_to_tpu(void)
+static inline void copy_image_to_tpu(uint32_t src_base)
 {
-    volatile const uint8_t *src = (volatile const uint8_t *)CPU_IMAGE_BASE;
+    volatile const uint8_t *src = (volatile const uint8_t *)src_base;
     volatile uint8_t       *dst = (volatile uint8_t *)TPU_PIXEL_BASE;
 
-    for (uint32_t i = 0; i < IMAGE_SIZE; i++)
+    for (uint32_t i = 0; i < IMAGE_SIZE; i += 4u)
     {
-        dst[i] = src[i];
+        uint8_t b0 = src[i];
+        uint8_t b1 = src[i + 1u];
+        uint8_t b2 = src[i + 2u];
+        uint8_t b3 = src[i + 3u];
+        dst[i]      = b0;
+        dst[i + 1u] = b1;
+        dst[i + 2u] = b2;
+        dst[i + 3u] = b3;
     }
 }
 
@@ -75,20 +72,20 @@ static inline void run_tpu_inference(volatile uint32_t *control,
 
 int main(void)
 {
-    volatile uint32_t *control      = (volatile uint32_t *)TPU_CONTROL;
-    volatile uint32_t *status       = (volatile uint32_t *)TPU_STATUS;
-    volatile uint32_t *prediction   = (volatile uint32_t *)TPU_PREDICTION;
-    volatile uint32_t *cycles       = (volatile uint32_t *)TPU_CYCLES;
-    volatile uint32_t *target_reg   = (volatile uint32_t *)TPU_TARGET_CLASS;
-    volatile uint32_t *config_reg   = (volatile uint32_t *)TPU_TRAIN_CONFIG;
-    volatile uint32_t *packet_info  = (volatile uint32_t *)TPU_PACKET_INFO;
+    volatile uint32_t *control     = (volatile uint32_t *)TPU_CONTROL;
+    volatile uint32_t *status      = (volatile uint32_t *)TPU_STATUS;
+    volatile uint32_t *prediction  = (volatile uint32_t *)TPU_PREDICTION;
+    volatile uint32_t *cycles      = (volatile uint32_t *)TPU_CYCLES;
+    volatile uint32_t *target_reg  = (volatile uint32_t *)TPU_TARGET_CLASS;
+    volatile uint32_t *config_reg  = (volatile uint32_t *)TPU_TRAIN_CONFIG;
+    volatile uint32_t *packet_info = (volatile uint32_t *)TPU_PACKET_INFO;
 
-    uint32_t info = *packet_info;
-    uint32_t mode = (info >> 8) & 0x03u;
+    uint32_t info     = *packet_info;
+    uint32_t mode     = (info >> 8) & 0x07u;
+    uint32_t src_base = info >> 16;
 
     if (mode == PKT_MODE_RAND_INIT)
     {
-        /* 0xCC: Wipe & randomize all 104,448 weights + zero 160 biases */
         *control = CTRL_INIT_RANDOM;
         while ((*status & STATUS_TRAIN_DONE) == 0u)
         {
@@ -96,37 +93,63 @@ int main(void)
         return 0;
     }
 
-    /* Modes 0 (Predict) and 1 (Train) both transfer the 784-byte image */
-    copy_image_to_tpu();
+    copy_image_to_tpu(src_base);
     run_tpu_inference(control, status);
 
-    if (mode == PKT_MODE_TRAIN)
+    if ((mode == PKT_MODE_TRAIN) || (mode == PKT_MODE_FAST_TRAIN))
     {
         uint32_t target_cls = info & 0x1Fu;
         uint32_t lr_preset  = (info >> 5) & 0x07u;
-        uint32_t cfg        = CFG_LR_DEFAULT_FT;
+
+        /* 8-Preset LR Ladder:
+         *   1 -> out=10, hid=11, err=6  (Fastest scratch warmup)
+         *   2 -> out=11, hid=12, err=6  (Medium scratch)
+         *   0 -> out=12, hid=13, err=7  (Default fine-tune)
+         *   3..7 -> out=10+p, hid=11+p, err=7 (13/14 down to 17/18!) */
+        uint32_t out_sh = 12u;
+        uint32_t hid_sh = 13u;
+        uint32_t err_sh = 7u;
 
         if (lr_preset == 1u)
-            cfg = CFG_LR_FAST_SCRATCH;
+        {
+            out_sh = 10u;
+            hid_sh = 11u;
+            err_sh = 6u;
+        }
         else if (lr_preset == 2u)
-            cfg = CFG_LR_MED_SCRATCH;
-        else if (lr_preset == 3u)
-            cfg = CFG_LR_GENTLE_FT;
+        {
+            out_sh = 11u;
+            hid_sh = 12u;
+            err_sh = 6u;
+        }
+        else if (lr_preset >= 3u)
+        {
+            out_sh = 10u + lr_preset;
+            hid_sh = 11u + lr_preset;
+        }
+
+        uint32_t flags = CFG_FLAG_STOCH;
+        if (mode == PKT_MODE_FAST_TRAIN)
+        {
+            flags |= CFG_FLAG_L2_DECAY;
+        }
+
+        uint32_t cfg = flags | (err_sh << 16) | (hid_sh << 8) | out_sh;
 
         *target_reg = target_cls;
         *config_reg = cfg;
 
-        /* Trigger hardware backpropagation & in-place weight update */
         *control = CTRL_START_TRAIN;
         while ((*status & STATUS_TRAIN_DONE) == 0u)
         {
         }
 
-        /* Re-run forward inference so UART returns updated prediction */
-        run_tpu_inference(control, status);
+        if (mode == PKT_MODE_TRAIN)
+        {
+            run_tpu_inference(control, status);
+        }
     }
 
-    /* Read prediction & cycles before halting via crt0.S (jal x0, _halt) */
     uint32_t pred_val = *prediction;
     uint32_t cyc_val  = *cycles;
     (void)pred_val;

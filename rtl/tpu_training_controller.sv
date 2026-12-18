@@ -38,6 +38,7 @@ module tpu_training_controller #(
     input  logic [4:0]  target_class,
     input  logic        use_cpu_delta,   // 0 = Hardware Softmax+CE, 1 = CPU delta_o
     input  logic        round_mode,      // 0 = Deterministic nearest, 1 = LFSR stochastic
+    input  logic        l2_enable = 1'b0,// 1 = Stochastic L2 weight decay (grad + 4*w_old)
     input  logic [4:0]  out_lr_shift,    // Output layer learning-rate right shift
     input  logic [4:0]  hid_lr_shift,    // Hidden layer learning-rate right shift
     input  logic [4:0]  err_shift,       // Right shift on W_o^T * delta_o -> INT8 delta_h
@@ -302,16 +303,18 @@ module tpu_training_controller #(
     // Latched configuration
     logic [4:0]         target_class_reg;
     logic               round_mode_reg;
+    logic               l2_enable_reg;
     logic [4:0]         out_lr_shift_reg;
     logic [4:0]         hid_lr_shift_reg;
     logic [4:0]         err_shift_reg;
     logic signed [31:0] err_half_reg;
 
     // Active layer shift & precomputed masks (eliminates dynamic mask barrel shifter)
-    logic        rmw_is_output;
-    logic [4:0]  active_lr_shift_reg;
-    logic [23:0] active_lr_mask_reg;
-    logic [23:0] active_lr_half_reg;
+    logic               rmw_is_output;
+    logic [4:0]         active_lr_shift_reg;
+    logic [23:0]        active_lr_mask_reg;
+    logic [23:0]        active_lr_half_reg;
+    logic signed [31:0] active_bias_half_reg;
 
     // Step A Softmax intermediates
     // Note: sum_exp_reg max is 32 * 256 = 8192, so (sum_exp_reg << 7)
@@ -357,6 +360,7 @@ module tpu_training_controller #(
     logic               pipe_is_neg_reg;    // P1: sign of gradient
     logic [15:0]        pipe_mag_reg;       // P1: 16-bit |gradient|
     logic [23:0]        pipe_rand24_reg;    // P1: masked 24-bit LFSR threshold
+    logic               pipe_l2_decay_reg;  // P1: 1-LSB stochastic L2 decay hit (|w|/2^19)
     logic [8:0]         pipe_step_base_reg; // P2: clamped integer shift result
     logic               pipe_round_up_reg;  // P2: fractional rounding carry
 
@@ -434,17 +438,25 @@ module tpu_training_controller #(
                              (round_mode_reg ? (w_rem24_comb > w_thresh24_comb)
                                              : (w_rem24_comb >= w_thresh24_comb));
 
-    // Shared Weight Pipeline Stage P3 combinational wires (10-bit add/sub + INT8 clamp)
+    // Shared Weight Pipeline Stage P3 combinational wires (10-bit add/sub + L2 + INT8 clamp)
     logic [9:0]         w_step10_comb;
     logic signed [10:0] w_step_sat_comb;
     logic signed [10:0] w_signed_step_comb;
+    logic signed [10:0] w_l2_nudge_comb;
     logic signed [10:0] w_updated_comb;
     logic signed [7:0]  w_clamped_comb;
+    logic [7:0]         old_w_abs_comb;
 
+    assign old_w_abs_comb     = pipe_old_w_reg[7] ? (-pipe_old_w_reg) : pipe_old_w_reg;
     assign w_step10_comb      = {1'b0, pipe_step_base_reg} + {9'd0, pipe_round_up_reg};
     assign w_step_sat_comb    = (w_step10_comb > 10'd255) ? 11'sd255 : $signed({1'b0, w_step10_comb});
     assign w_signed_step_comb = pipe_is_neg_reg ? (-w_step_sat_comb) : w_step_sat_comb;
-    assign w_updated_comb     = $signed({{3{pipe_old_w_reg[7]}}, pipe_old_w_reg}) - w_signed_step_comb;
+    // If stochastic L2 triggered, nudge old_w 1 LSB toward 0 (subtract +1 if w>0, -1 if w<0)
+    assign w_l2_nudge_comb    = !pipe_l2_decay_reg ? 11'sd0 :
+                                (pipe_old_w_reg > 8'sd0 ? 11'sd1 :
+                                (pipe_old_w_reg < 8'sd0 ? -11'sd1 : 11'sd0));
+    assign w_updated_comb     = $signed({{3{pipe_old_w_reg[7]}}, pipe_old_w_reg}) -
+                                w_signed_step_comb - w_l2_nudge_comb;
 
     always_comb begin
         if (w_updated_comb > 11'sd127)
@@ -492,15 +504,17 @@ module tpu_training_controller #(
 
             target_class_reg    <= 5'd0;
             round_mode_reg      <= 1'b0;
+            l2_enable_reg       <= 1'b0;
             out_lr_shift_reg    <= 5'd12;
             hid_lr_shift_reg    <= 5'd12;
             err_shift_reg       <= 5'd7;
             err_half_reg        <= 32'sd64;
 
-            rmw_is_output       <= 1'b1;
-            active_lr_shift_reg <= 5'd12;
-            active_lr_mask_reg  <= 24'h000FFF;
-            active_lr_half_reg  <= 24'h000800;
+            rmw_is_output        <= 1'b1;
+            active_lr_shift_reg  <= 5'd12;
+            active_lr_mask_reg   <= 24'h000FFF;
+            active_lr_half_reg   <= 24'h000800;
+            active_bias_half_reg <= 32'sd0;
 
             idx_cnt       <= 6'd0;
             max_score_reg <= -9'sd128;
@@ -532,6 +546,7 @@ module tpu_training_controller #(
             pipe_is_neg_reg    <= 1'b0;
             pipe_mag_reg       <= 16'd0;
             pipe_rand24_reg    <= 24'd0;
+            pipe_l2_decay_reg  <= 1'b0;
             pipe_step_base_reg <= 9'd0;
             pipe_round_up_reg  <= 1'b0;
 
@@ -593,9 +608,10 @@ module tpu_training_controller #(
             hidden_bias_write_enable   <= 1'b0;
             output_bias_write_enable   <= 1'b0;
 
-            // Advance 24-bit LFSR during random init or stochastic rounding
+            // Advance 24-bit LFSR during random init, stochastic rounding, or L2 decay
             if ((state != ST_IDLE) &&
                 (round_mode_reg ||
+                 l2_enable_reg  ||
                  state == ST_INIT_OUT_W ||
                  state == ST_INIT_HID_W)) begin
                 lfsr_reg <= {lfsr_reg[22:0], lfsr_feedback};
@@ -622,6 +638,7 @@ module tpu_training_controller #(
                         busy_reg         <= 1'b1;
                         target_class_reg <= target_class;
                         round_mode_reg   <= round_mode;
+                        l2_enable_reg    <= l2_enable;
                         out_lr_shift_reg <= out_lr_shift;
                         hid_lr_shift_reg <= hid_lr_shift;
                         err_shift_reg    <= err_shift;
@@ -812,12 +829,8 @@ module tpu_training_controller #(
                     hidden_act_read_enable  <= 1'b1;
                     hidden_act_read_address <= ({27'd0, hg_cnt} << 3) + {28'd0, sub_cnt};
 
-                    if (err_shift_reg == 5'd0)
-                        relu_rounded_reg <= sel_err_acc_comb;
-                    else if (sel_err_acc_comb >= 0)
-                        relu_rounded_reg <= sel_err_acc_comb + err_half_reg;
-                    else
-                        relu_rounded_reg <= sel_err_acc_comb - err_half_reg;
+                    relu_rounded_reg <= (err_shift_reg == 5'd0) ? sel_err_acc_comb
+                                                                : (sel_err_acc_comb + err_half_reg);
 
                     state <= ST_B_RELU_WAIT;
                 end
@@ -835,19 +848,22 @@ module tpu_training_controller #(
 
                 ST_B_RELU_STORE: begin
                     hidden_error_buffer[{hg_cnt[3:0], sub_cnt[2:0]}] <=
-                        (hidden_act_read_data == 8'd0) ? 8'sd0 : relu_clamped_reg;
+                        ((hidden_act_read_data == 8'd0) ||
+                         ((hidden_act_read_data == 8'd255) && relu_clamped_reg[7])) ? 8'sd0 : relu_clamped_reg;
 
                     if (sub_cnt == 4'd7) begin
                         if (hg_cnt == 5'd15) begin
                             // Preload output-layer shift masks once before Step C!
-                            rmw_is_output       <= 1'b1;
-                            active_lr_shift_reg <= out_lr_shift_reg;
-                            active_lr_mask_reg  <= (out_lr_shift_reg == 5'd0) ? 24'd0 :
-                                                   ((24'd1 << out_lr_shift_reg) - 24'd1);
-                            active_lr_half_reg  <= (out_lr_shift_reg == 5'd0) ? 24'd0 :
-                                                   (24'd1 << (out_lr_shift_reg - 5'd1));
-                            bias_cnt            <= 8'd0;
-                            state               <= ST_C_BIAS_ADDR;
+                            rmw_is_output        <= 1'b1;
+                            active_lr_shift_reg  <= out_lr_shift_reg;
+                            active_lr_mask_reg   <= (out_lr_shift_reg == 5'd0) ? 24'd0 :
+                                                    ((24'd1 << out_lr_shift_reg) - 24'd1);
+                            active_lr_half_reg   <= (out_lr_shift_reg == 5'd0) ? 24'd0 :
+                                                    (24'd1 << (out_lr_shift_reg - 5'd1));
+                            active_bias_half_reg <= (out_lr_shift_reg > 5'd14) ?
+                                                    (32'sd1 <<< (out_lr_shift_reg - 5'd1)) : 32'sd0;
+                            bias_cnt             <= 8'd0;
+                            state                <= ST_C_BIAS_ADDR;
                         end else begin
                             hg_cnt <= hg_cnt + 5'd1;
                             state  <= ST_B_GROUP_INIT;
@@ -869,8 +885,8 @@ module tpu_training_controller #(
                 end
 
                 ST_C_BIAS_WAIT: begin
-                    bias_step_reg <= ($signed({{24{bias_delta_latch[7]}}, bias_delta_latch}) <<< 14)
-                                     >>> active_lr_shift_reg;
+                    bias_step_reg <= (($signed({{24{bias_delta_latch[7]}}, bias_delta_latch}) <<< 14) +
+                                      active_bias_half_reg) >>> active_lr_shift_reg;
                     state         <= ST_C_BIAS_WRITE;
                 end
 
@@ -973,14 +989,16 @@ module tpu_training_controller #(
                         hg_cnt <= 5'd0;
                         if (og_cnt == 3'd3) begin
                             // Preload hidden-layer shift masks once before Step D!
-                            rmw_is_output       <= 1'b0;
-                            active_lr_shift_reg <= hid_lr_shift_reg;
-                            active_lr_mask_reg  <= (hid_lr_shift_reg == 5'd0) ? 24'd0 :
-                                                   ((24'd1 << hid_lr_shift_reg) - 24'd1);
-                            active_lr_half_reg  <= (hid_lr_shift_reg == 5'd0) ? 24'd0 :
-                                                   (24'd1 << (hid_lr_shift_reg - 5'd1));
-                            bias_cnt            <= 8'd0;
-                            state               <= ST_D_BIAS_ADDR;
+                            rmw_is_output        <= 1'b0;
+                            active_lr_shift_reg  <= hid_lr_shift_reg;
+                            active_lr_mask_reg   <= (hid_lr_shift_reg == 5'd0) ? 24'd0 :
+                                                    ((24'd1 << hid_lr_shift_reg) - 24'd1);
+                            active_lr_half_reg   <= (hid_lr_shift_reg == 5'd0) ? 24'd0 :
+                                                    (24'd1 << (hid_lr_shift_reg - 5'd1));
+                            active_bias_half_reg <= (hid_lr_shift_reg > 5'd14) ?
+                                                    (32'sd1 <<< (hid_lr_shift_reg - 5'd1)) : 32'sd0;
+                            bias_cnt             <= 8'd0;
+                            state                <= ST_D_BIAS_ADDR;
                         end else begin
                             og_cnt <= og_cnt + 3'd1;
                             state  <= ST_C_TILE_DELTA;
@@ -1004,8 +1022,8 @@ module tpu_training_controller #(
                 end
 
                 ST_D_BIAS_WAIT: begin
-                    bias_step_reg <= ($signed({{24{bias_delta_latch[7]}}, bias_delta_latch}) <<< 14)
-                                     >>> active_lr_shift_reg;
+                    bias_step_reg <= (($signed({{24{bias_delta_latch[7]}}, bias_delta_latch}) <<< 14) +
+                                      active_bias_half_reg) >>> active_lr_shift_reg;
                     state         <= ST_D_BIAS_WRITE;
                 end
 
@@ -1131,10 +1149,14 @@ module tpu_training_controller #(
                 end
 
                 ST_RMW_P1_ABS: begin
-                    pipe_is_neg_reg <= pipe_grad_reg[16];
-                    pipe_mag_reg    <= pipe_grad_reg[16] ? (-pipe_grad_reg[15:0]) : pipe_grad_reg[15:0];
-                    pipe_rand24_reg <= lfsr_reg & active_lr_mask_reg;
-                    state           <= ST_RMW_P2_SHIFT;
+                    pipe_is_neg_reg   <= pipe_grad_reg[16];
+                    pipe_mag_reg      <= pipe_grad_reg[16] ? (-pipe_grad_reg[15:0]) : pipe_grad_reg[15:0];
+                    pipe_rand24_reg   <= lfsr_reg & active_lr_mask_reg;
+                    // Calibrated per-sample L2 weight decay: P(1-LSB decay) = |w| / 2^19 (~2e-6 * |w|)
+                    pipe_l2_decay_reg <= l2_enable_reg &&
+                                         (active_lr_shift_reg <= 5'd18) &&
+                                         ({11'd0, old_w_abs_comb} > lfsr_reg[23:5]);
+                    state             <= ST_RMW_P2_SHIFT;
                 end
 
                 ST_RMW_P2_SHIFT: begin
