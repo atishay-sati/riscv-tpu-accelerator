@@ -8,7 +8,7 @@ The system runs and trains a 32-class *Quick, Draw!* MLP ($784 \rightarrow 128 \
 
 ### Key Highlights
 
-- **End-to-End On-Chip Training:** Trains from random initialization (`0xCC`) to **77.25% peak validation accuracy** on 32-class *Quick, Draw!* in pure INT8 hardware (vs. 85.00% offline FP32/QAT baseline).
+- **End-to-End On-Chip Training:** Trains from random initialization (`0xCC`) to **78.88% peak validation accuracy** on 32-class *Quick, Draw!* in pure INT8 hardware (vs. 85.00% offline FP32/QAT baseline).
 - **Zero Extra BRAM & DSPs for Training:** Reuses the shared $8 \times 8$ systolic array (`74 / 90` DSP48E1s) and stores error buffers in 160 B of distributed LUTRAM (`41 / 50` BRAM tiles total).
 - **Custom RV32I Control Plane:** Multicycle RV32I CPU orchestrates packet decoding, inference, and training through a lightweight MMIO interface (`20` LUTs, `0` DSPs).
 - **High-Speed Pipelined Link:** 8-byte bitmask sparse compression ($2.61\times$ smaller payloads) + 8-slot Ping-Pong FIFO at 2–3 MBaud.
