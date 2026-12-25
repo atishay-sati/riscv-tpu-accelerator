@@ -20,15 +20,17 @@ module requantize_int8 (
     // FSM states
     // --------------------------------------------------------
 
-    localparam IDLE          = 3'd0;
-    localparam ROUND         = 3'd1;
-    localparam SHIFT_PREP    = 3'd2;
-    localparam SHIFT_CORRECT = 3'd3;
-    localparam ZERO_POINT    = 3'd4;
-    localparam APPLY_RELU    = 3'd5;
-    localparam CLAMP         = 3'd6;
+    localparam IDLE          = 4'd0;
+    localparam ROUND_LO      = 4'd1;
+    localparam ROUND_HI      = 4'd2;
+    localparam SHIFT_MASK    = 4'd3;
+    localparam SHIFT_PREP    = 4'd4;
+    localparam SHIFT_CORRECT = 4'd5;
+    localparam ZERO_POINT    = 4'd6;
+    localparam APPLY_RELU    = 4'd7;
+    localparam CLAMP         = 4'd8;
 
-    logic [2:0] state;
+    logic [3:0] state;
 
     // --------------------------------------------------------
     // Captured input parameters
@@ -51,8 +53,24 @@ module requantize_int8 (
     // Stage 1: 32-bit accumulator multiplied by 32-bit multiplier.
     logic signed [63:0] product_reg;
 
+    // Stage 1.5: split 64-bit rounding addition into 32-bit halves (<= 7 levels)
+    logic [32:0]        round_lo_reg;
+    logic signed [31:0] prod_hi_reg;
+    logic               round_is_neg_reg;
+
     // Stage 2: rounded high multiplication result.
     logic signed [63:0] high_result_reg;
+
+    // Zero-carry combinational bitmask (1 LUT6/bit, 0 CARRY4s)
+    logic [63:0] mask_comb;
+    logic [63:0] half_comb;
+
+    always_comb begin
+        for (int i = 0; i < 64; i++) begin
+            mask_comb[i] = (i < right_shift);
+            half_comb[i] = (right_shift != 0) && (right_shift == (i + 1));
+        end
+    end
 
     // Stage 3: shift and rounding intermediates.
     logic signed [63:0] mask_reg;
@@ -74,6 +92,9 @@ module requantize_int8 (
             state <= IDLE;
 
             product_reg <= 0;
+            round_lo_reg <= 0;
+            prod_hi_reg <= 0;
+            round_is_neg_reg <= 1'b0;
             high_result_reg <= 0;
 
             mask_reg <= 0;
@@ -117,29 +138,61 @@ module requantize_int8 (
                         // multiplication and its 64-bit result.
                         product_reg <= accumulator * multiplier;
 
-                        state <= ROUND;
+                        state <= ROUND_LO;
 
                     end
 
                 end
 
                 // ============================================
-                // ROUND: Saturating rounding doubling high mul
+                // ROUND_LO: Lower 32 bits of 64-bit rounding add
                 // ============================================
 
-                ROUND: begin
+                ROUND_LO: begin
 
                     if (product_reg >= 0) begin
-
-                        high_result_reg <=
-                            (product_reg + 64'sd1073741824) >>> 31;
-
+                        round_lo_reg     <= {1'b0, product_reg[31:0]} + 33'd1073741824;
+                        round_is_neg_reg <= 1'b0;
                     end else begin
+                        round_lo_reg     <= {1'b0, product_reg[31:0]} + 33'h0000_0000_C000_0001;
+                        round_is_neg_reg <= 1'b1;
+                    end
+                    prod_hi_reg <= product_reg[63:32];
+                    state       <= ROUND_HI;
 
-                        high_result_reg <=
-                            (product_reg +
-                             (64'sd1 - 64'sd1073741824)) >>> 31;
+                end
 
+                // ============================================
+                // ROUND_HI: Upper 32 bits + carry, then >>> 31
+                // ============================================
+
+                ROUND_HI: begin
+
+                    begin
+                        logic signed [31:0] hi_sum;
+                        hi_sum = prod_hi_reg +
+                                 (round_is_neg_reg ? -32'sd1 : 32'sd0) +
+                                 {31'd0, round_lo_reg[32]};
+                        high_result_reg <= ($signed({hi_sum, round_lo_reg[31:0]})) >>> 31;
+                    end
+
+                    state <= SHIFT_MASK;
+
+                end
+
+                // ============================================
+                // SHIFT_MASK: Stage 1 of split 64-bit shift
+                // (compute mask & arithmetic right shift)
+                // ============================================
+
+                SHIFT_MASK: begin
+
+                    if (right_shift > 0) begin
+                        mask_reg           <= mask_comb;
+                        shifted_result_reg <= high_result_reg >>> right_shift;
+                    end else begin
+                        mask_reg           <= 0;
+                        shifted_result_reg <= high_result_reg;
                     end
 
                     state <= SHIFT_PREP;
@@ -147,34 +200,23 @@ module requantize_int8 (
                 end
 
                 // ============================================
-                // SHIFT_PREP: Calculate shift intermediates
+                // SHIFT_PREP: Stage 2 of split 64-bit shift
+                // (compute remainder & rounding threshold)
                 // ============================================
 
                 SHIFT_PREP: begin
 
                     if (right_shift > 0) begin
 
-                        mask_reg <=
-                            (64'sd1 <<< right_shift) - 64'sd1;
+                        remainder_reg <= high_result_reg & mask_reg;
 
-                        remainder_reg <=
-                            high_result_reg &
-                            ((64'sd1 <<< right_shift) - 64'sd1);
-
-                        threshold_reg <=
-                            (((64'sd1 <<< right_shift) - 64'sd1) >>> 1)
+                        threshold_reg <= (mask_reg >>> 1)
                             + (high_result_reg < 0 ? 64'sd1 : 64'sd0);
-
-                        shifted_result_reg <=
-                            high_result_reg >>> right_shift;
 
                     end else begin
 
-                        mask_reg <= 0;
                         remainder_reg <= 0;
                         threshold_reg <= 0;
-
-                        shifted_result_reg <= high_result_reg;
 
                     end
 

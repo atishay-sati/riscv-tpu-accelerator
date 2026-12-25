@@ -1,64 +1,30 @@
-
 `timescale 1ns / 1ps
 
 //============================================================
 // Module: data_memory
 //
-// Description:
-// Byte-addressable, 32-bit data memory for the custom RV32I CPU.
+// True Dual-Port Synchronous Block RAM (BRAM) data memory
+// for the custom RV32I CPU:
+//   - Port A: CPU synchronous 32-bit read + byte-write-enable
+//   - Port B: External UART synchronous byte-write port
 //
-// INTERNAL MEMORY ORGANIZATION:
-//
-// Four independent 8-bit memory lanes:
-//
-//   memory_byte0: bits [7:0]
-//   memory_byte1: bits [15:8]
-//   memory_byte2: bits [23:16]
-//   memory_byte3: bits [31:24]
-//
-// Supported loads:
-//   LB, LBU, LH, LHU, LW
-//
-// Supported stores:
-//   SB, SH, SW
-//
-// External writes:
-//   UART can write individual pixel bytes.
-//   UART writes have priority over CPU writes.
-//
-// Access size:
-//   00 = Byte
-//   01 = Halfword
-//   10 = Word
-//
-// Read timing:
-//   Synchronous read.
-//
-// Alignment:
-//   Byte: any address.
-//   Halfword: address[0] must be zero.
-//   Word: address[1:0] must be zero.
-//
-// IMPORTANT:
-//   The address-validity optimization below assumes DEPTH=1024.
-//   Valid byte addresses are 0x00000000 through 0x00000FFF.
-//
+// Structured to match Vivado UG901's exact True Dual-Port
+// Block RAM template (pre-decoded per-lane WE/DIN, clean
+// `always @(posedge clk)` per port, and separate metadata FFs)
+// so Vivado reliably infers RAMB18E1/RAMB36E1 without
+// [Synth 8-2913].
 //============================================================
-
 module data_memory #(
-
     parameter integer DEPTH = 1024,
     parameter MEM_FILE = ""
-
 )(
-
     input  logic        clk,
 
-    // CPU address and write data
+    // Port A: CPU address and write data
     input  logic [31:0] address,
     input  logic [31:0] write_data,
 
-    // CPU memory controls
+    // Port A: CPU memory controls
     input  logic        read_enable,
     input  logic        write_enable,
 
@@ -68,469 +34,234 @@ module data_memory #(
     // 0 = Sign extension, 1 = Zero extension
     input  logic        load_unsigned,
 
-    // UART external byte-write interface
+    // Port B: UART external byte-write interface
     input  logic        external_write_enable,
     input  logic [31:0] external_write_address,
     input  logic [7:0]  external_write_data,
 
-    // Read result
+    // Port A: Registered read result (1-cycle BRAM latency)
     output logic [31:0] read_data
-
 );
-
-    //========================================================
-    // 1. ACCESS SIZE DEFINITIONS
-    //========================================================
 
     localparam logic [1:0] SIZE_BYTE = 2'b00;
     localparam logic [1:0] SIZE_HALF = 2'b01;
     localparam logic [1:0] SIZE_WORD = 2'b10;
 
-
-    //========================================================
-    // 2. FOUR 8-BIT MEMORY LANES
-    //========================================================
-
-    logic [7:0] memory_byte0 [0:DEPTH-1];
-    logic [7:0] memory_byte1 [0:DEPTH-1];
-    logic [7:0] memory_byte2 [0:DEPTH-1];
-    logic [7:0] memory_byte3 [0:DEPTH-1];
-
-
-    //========================================================
-    // 3. CPU ADDRESS SIGNALS
-    //========================================================
-
-    logic [29:0] word_address;
-    logic [1:0]  byte_offset;
-
-    assign word_address = address[31:2];
-    assign byte_offset  = address[1:0];
-
-    // Parameterized byte-address range check for DEPTH 32-bit words
-    // (e.g., DEPTH=1024 -> 4096B [11:0], DEPTH=2048 -> 8192B [12:0]).
     localparam integer BYTE_ADDR_BITS = $clog2(DEPTH * 4);
+    localparam integer WORD_ADDR_BITS = $clog2(DEPTH);
 
-    logic cpu_address_valid;
+    // Four independent 8-bit True Dual-Port BRAM lanes
+    (* ram_style = "block" *) logic [7:0] memory_byte0 [0:DEPTH-1];
+    (* ram_style = "block" *) logic [7:0] memory_byte1 [0:DEPTH-1];
+    (* ram_style = "block" *) logic [7:0] memory_byte2 [0:DEPTH-1];
+    (* ram_style = "block" *) logic [7:0] memory_byte3 [0:DEPTH-1];
 
-    assign cpu_address_valid = (address[31:BYTE_ADDR_BITS] == '0);
+    // Port A address decode
+    logic [WORD_ADDR_BITS-1:0] cpu_word_addr;
+    logic [1:0]                cpu_byte_off;
+    logic                      cpu_addr_valid;
 
+    assign cpu_word_addr  = address[BYTE_ADDR_BITS-1:2];
+    assign cpu_byte_off   = address[1:0];
+    assign cpu_addr_valid = (address[31:BYTE_ADDR_BITS] == '0);
 
-    //========================================================
-    // 4. UART EXTERNAL ADDRESS SIGNALS
-    //========================================================
+    // Port B address decode
+    logic [WORD_ADDR_BITS-1:0] ext_word_addr;
+    logic [1:0]                ext_byte_off;
+    logic                      ext_addr_valid;
 
-    logic [29:0] external_word_address;
-    logic [1:0]  external_byte_offset;
+    assign ext_word_addr  = external_write_address[BYTE_ADDR_BITS-1:2];
+    assign ext_byte_off   = external_write_address[1:0];
+    assign ext_addr_valid = (external_write_address[31:BYTE_ADDR_BITS] == '0);
 
-    assign external_word_address =
-        external_write_address[31:2];
+    // Optional initialization from hex file (synthesis/sim init only)
+    integer init_i;
+    logic [31:0] init_word;
 
-    assign external_byte_offset =
-        external_write_address[1:0];
+    initial begin
+        for (init_i = 0; init_i < DEPTH; init_i = init_i + 1) begin
+            memory_byte0[init_i] = 8'b0;
+            memory_byte1[init_i] = 8'b0;
+            memory_byte2[init_i] = 8'b0;
+            memory_byte3[init_i] = 8'b0;
+        end
+        if (MEM_FILE != "") begin
+            logic [31:0] init_mem [0:DEPTH-1];
+            $readmemh(MEM_FILE, init_mem);
+            for (init_i = 0; init_i < DEPTH; init_i = init_i + 1) begin
+                init_word = init_mem[init_i];
+                memory_byte0[init_i] = init_word[7:0];
+                memory_byte1[init_i] = init_word[15:8];
+                memory_byte2[init_i] = init_word[23:16];
+                memory_byte3[init_i] = init_word[31:24];
+            end
+        end
+    end
 
-    // UART byte addresses must also be within the parameterized
-    // memory byte-address range.
-    logic external_address_valid;
+    // --------------------------------------------------------
+    // Pre-decode per-lane write enables and write data
+    // (keeps BRAM inference blocks strictly canonical for UG901)
+    // --------------------------------------------------------
+    logic [3:0] we_a;
+    logic [7:0] din_a0, din_a1, din_a2, din_a3;
+    logic [3:0] en_a;
 
-    assign external_address_valid =
-        (external_write_address[31:BYTE_ADDR_BITS] == '0);
+    always_comb begin
+        we_a   = 4'b0000;
+        din_a0 = write_data[7:0];
+        din_a1 = write_data[15:8];
+        din_a2 = write_data[23:16];
+        din_a3 = write_data[31:24];
 
+        if (write_enable && cpu_addr_valid) begin
+            case (access_size)
+                SIZE_BYTE: begin
+                    case (cpu_byte_off)
+                        2'b00: begin we_a[0] = 1'b1; din_a0 = write_data[7:0]; end
+                        2'b01: begin we_a[1] = 1'b1; din_a1 = write_data[7:0]; end
+                        2'b10: begin we_a[2] = 1'b1; din_a2 = write_data[7:0]; end
+                        2'b11: begin we_a[3] = 1'b1; din_a3 = write_data[7:0]; end
+                    endcase
+                end
+                SIZE_HALF: begin
+                    if (cpu_byte_off == 2'b00) begin
+                        we_a[0] = 1'b1; din_a0 = write_data[7:0];
+                        we_a[1] = 1'b1; din_a1 = write_data[15:8];
+                    end else if (cpu_byte_off == 2'b10) begin
+                        we_a[2] = 1'b1; din_a2 = write_data[7:0];
+                        we_a[3] = 1'b1; din_a3 = write_data[15:8];
+                    end
+                end
+                SIZE_WORD: begin
+                    if (cpu_byte_off == 2'b00) begin
+                        we_a = 4'b1111;
+                    end
+                end
+                default: we_a = 4'b0000;
+            endcase
+        end
+    end
 
-    //========================================================
-    // 5. REGISTERED READ SIGNALS
-    //========================================================
+    assign en_a = {4{read_enable}} | we_a;
 
-    logic [31:0] read_word_register;
+    logic [3:0] we_b;
+    assign we_b[0] = external_write_enable && ext_addr_valid && (ext_byte_off == 2'b00);
+    assign we_b[1] = external_write_enable && ext_addr_valid && (ext_byte_off == 2'b01);
+    assign we_b[2] = external_write_enable && ext_addr_valid && (ext_byte_off == 2'b10);
+    assign we_b[3] = external_write_enable && ext_addr_valid && (ext_byte_off == 2'b11);
 
+    // Registered Port A read outputs
+    logic [7:0] q_b0, q_b1, q_b2, q_b3;
+
+    // --------------------------------------------------------
+    // BRAM Port A (CPU Read/Write) — UG901 TDP Read-First
+    // --------------------------------------------------------
+    always @(posedge clk) begin
+        if (en_a[0]) begin
+            if (we_a[0])
+                memory_byte0[cpu_word_addr] <= din_a0;
+            q_b0 <= memory_byte0[cpu_word_addr];
+        end
+    end
+
+    always @(posedge clk) begin
+        if (en_a[1]) begin
+            if (we_a[1])
+                memory_byte1[cpu_word_addr] <= din_a1;
+            q_b1 <= memory_byte1[cpu_word_addr];
+        end
+    end
+
+    always @(posedge clk) begin
+        if (en_a[2]) begin
+            if (we_a[2])
+                memory_byte2[cpu_word_addr] <= din_a2;
+            q_b2 <= memory_byte2[cpu_word_addr];
+        end
+    end
+
+    always @(posedge clk) begin
+        if (en_a[3]) begin
+            if (we_a[3])
+                memory_byte3[cpu_word_addr] <= din_a3;
+            q_b3 <= memory_byte3[cpu_word_addr];
+        end
+    end
+
+    // --------------------------------------------------------
+    // BRAM Port B (External UART Byte Write) — UG901 TDP
+    // --------------------------------------------------------
+    always @(posedge clk) begin
+        if (we_b[0])
+            memory_byte0[ext_word_addr] <= external_write_data;
+    end
+
+    always @(posedge clk) begin
+        if (we_b[1])
+            memory_byte1[ext_word_addr] <= external_write_data;
+    end
+
+    always @(posedge clk) begin
+        if (we_b[2])
+            memory_byte2[ext_word_addr] <= external_write_data;
+    end
+
+    always @(posedge clk) begin
+        if (we_b[3])
+            memory_byte3[ext_word_addr] <= external_write_data;
+    end
+
+    // --------------------------------------------------------
+    // Separate Read-Metadata Pipeline Registers
+    // --------------------------------------------------------
     logic [1:0] read_byte_offset;
     logic [1:0] read_access_size;
     logic       read_load_unsigned;
     logic       read_address_valid;
 
-
-    //========================================================
-    // 6. MEMORY INITIALIZATION
-    //========================================================
-
-    logic [31:0] initialization_memory [0:DEPTH-1];
-
-    integer i;
-
-    initial begin
-
-        for (i = 0; i < DEPTH; i = i + 1) begin
-
-            memory_byte0[i] = 8'b0;
-            memory_byte1[i] = 8'b0;
-            memory_byte2[i] = 8'b0;
-            memory_byte3[i] = 8'b0;
-
-            initialization_memory[i] = 32'b0;
-
-        end
-
-        if (MEM_FILE != "") begin
-
-            $readmemh(MEM_FILE, initialization_memory);
-
-            for (i = 0; i < DEPTH; i = i + 1) begin
-
-                memory_byte0[i] =
-                    initialization_memory[i][7:0];
-
-                memory_byte1[i] =
-                    initialization_memory[i][15:8];
-
-                memory_byte2[i] =
-                    initialization_memory[i][23:16];
-
-                memory_byte3[i] =
-                    initialization_memory[i][31:24];
-
-            end
-
-        end
-
-    end
-
-
-    //========================================================
-    // 7. MEMORY WRITE LOGIC
-    //========================================================
-
-    // UART writes have priority over CPU writes.
-
     always_ff @(posedge clk) begin
-
-        //====================================================
-        // PRIORITY 1: UART EXTERNAL BYTE WRITE
-        //====================================================
-
-        if (external_write_enable && external_address_valid) begin
-
-            case (external_byte_offset)
-
-                2'b00: begin
-                    memory_byte0[external_word_address]
-                        <= external_write_data;
-                end
-
-                2'b01: begin
-                    memory_byte1[external_word_address]
-                        <= external_write_data;
-                end
-
-                2'b10: begin
-                    memory_byte2[external_word_address]
-                        <= external_write_data;
-                end
-
-                2'b11: begin
-                    memory_byte3[external_word_address]
-                        <= external_write_data;
-                end
-
-            endcase
-
-        end
-
-
-        //====================================================
-        // PRIORITY 2: CPU MEMORY WRITE
-        //====================================================
-
-        else if (write_enable && cpu_address_valid) begin
-
-            case (access_size)
-
-                //============================================
-                // SB: STORE BYTE
-                //============================================
-
-                SIZE_BYTE: begin
-
-                    case (byte_offset)
-
-                        2'b00: begin
-                            memory_byte0[word_address]
-                                <= write_data[7:0];
-                        end
-
-                        2'b01: begin
-                            memory_byte1[word_address]
-                                <= write_data[7:0];
-                        end
-
-                        2'b10: begin
-                            memory_byte2[word_address]
-                                <= write_data[7:0];
-                        end
-
-                        2'b11: begin
-                            memory_byte3[word_address]
-                                <= write_data[7:0];
-                        end
-
-                    endcase
-
-                end
-
-
-                //============================================
-                // SH: STORE HALFWORD
-                //============================================
-
-                SIZE_HALF: begin
-
-                    case (byte_offset)
-
-                        2'b00: begin
-
-                            memory_byte0[word_address]
-                                <= write_data[7:0];
-
-                            memory_byte1[word_address]
-                                <= write_data[15:8];
-
-                        end
-
-                        2'b10: begin
-
-                            memory_byte2[word_address]
-                                <= write_data[7:0];
-
-                            memory_byte3[word_address]
-                                <= write_data[15:8];
-
-                        end
-
-                        default: begin
-                            // Ignore misaligned stores.
-                        end
-
-                    endcase
-
-                end
-
-
-                //============================================
-                // SW: STORE WORD
-                //============================================
-
-                SIZE_WORD: begin
-
-                    if (byte_offset == 2'b00) begin
-
-                        memory_byte0[word_address]
-                            <= write_data[7:0];
-
-                        memory_byte1[word_address]
-                            <= write_data[15:8];
-
-                        memory_byte2[word_address]
-                            <= write_data[23:16];
-
-                        memory_byte3[word_address]
-                            <= write_data[31:24];
-
-                    end
-
-                end
-
-
-                default: begin
-                    // Unsupported access size.
-                end
-
-            endcase
-
-        end
-
-    end
-
-
-    //========================================================
-    // 8. SYNCHRONOUS MEMORY READ
-    //========================================================
-
-    always_ff @(posedge clk) begin
-
         if (read_enable) begin
-
-            read_byte_offset   <= byte_offset;
+            read_byte_offset   <= cpu_byte_off;
             read_access_size   <= access_size;
             read_load_unsigned <= load_unsigned;
-
-            if (cpu_address_valid) begin
-
-                read_word_register <= {
-                    memory_byte3[word_address],
-                    memory_byte2[word_address],
-                    memory_byte1[word_address],
-                    memory_byte0[word_address]
-                };
-
-                read_address_valid <= 1'b1;
-
-            end
-
-            else begin
-
-                read_address_valid <= 1'b0;
-
-            end
-
+            read_address_valid <= cpu_addr_valid;
         end
-
     end
 
-
-    //========================================================
-    // 9. LOAD DATA SELECTION
-    //========================================================
-
+    // --------------------------------------------------------
+    // Load Alignment & Sign/Zero Extension
+    // --------------------------------------------------------
     logic [7:0]  selected_byte;
     logic [15:0] selected_halfword;
 
     always_comb begin
-
-        // Select byte.
-
         case (read_byte_offset)
-
-            2'b00: selected_byte = read_word_register[7:0];
-            2'b01: selected_byte = read_word_register[15:8];
-            2'b10: selected_byte = read_word_register[23:16];
-            2'b11: selected_byte = read_word_register[31:24];
-
-            default: selected_byte = 8'b0;
-
+            2'b00:   selected_byte = q_b0;
+            2'b01:   selected_byte = q_b1;
+            2'b10:   selected_byte = q_b2;
+            default: selected_byte = q_b3;
         endcase
-
-
-        // Select halfword.
-
-        if (read_byte_offset[1] == 1'b0) begin
-
-            selected_halfword = read_word_register[15:0];
-
-        end
-
-        else begin
-
-            selected_halfword = read_word_register[31:16];
-
-        end
-
+        selected_halfword = (read_byte_offset[1] == 1'b0) ? {q_b1, q_b0} : {q_b3, q_b2};
     end
 
-
-    //========================================================
-    // 10. LOAD SIGN EXTENSION AND RESULT FORMATTING
-    //========================================================
-
     always_comb begin
-
         read_data = 32'b0;
-
         if (read_address_valid) begin
-
             case (read_access_size)
-
-                //============================================
-                // LB / LBU: LOAD BYTE
-                //============================================
-
-                SIZE_BYTE: begin
-
-                    if (read_load_unsigned) begin
-
-                        read_data = {
-                            24'b0,
-                            selected_byte
-                        };
-
-                    end
-
-                    else begin
-
-                        read_data = {
-                            {24{selected_byte[7]}},
-                            selected_byte
-                        };
-
-                    end
-
-                end
-
-
-                //============================================
-                // LH / LHU: LOAD HALFWORD
-                //============================================
-
+                SIZE_BYTE: read_data = read_load_unsigned ? {24'b0, selected_byte}
+                                                          : {{24{selected_byte[7]}}, selected_byte};
                 SIZE_HALF: begin
-
-                    if (read_byte_offset[0] == 1'b0) begin
-
-                        if (read_load_unsigned) begin
-
-                            read_data = {
-                                16'b0,
-                                selected_halfword
-                            };
-
-                        end
-
-                        else begin
-
-                            read_data = {
-                                {16{selected_halfword[15]}},
-                                selected_halfword
-                            };
-
-                        end
-
-                    end
-
-                    else begin
-
-                        read_data = 32'b0;
-
-                    end
-
+                    if (read_byte_offset[0] == 1'b0)
+                        read_data = read_load_unsigned ? {16'b0, selected_halfword}
+                                                       : {{16{selected_halfword[15]}}, selected_halfword};
                 end
-
-
-                //============================================
-                // LW: LOAD WORD
-                //============================================
-
                 SIZE_WORD: begin
-
-                    if (read_byte_offset == 2'b00) begin
-
-                        read_data = read_word_register;
-
-                    end
-
-                    else begin
-
-                        read_data = 32'b0;
-
-                    end
-
+                    if (read_byte_offset == 2'b00)
+                        read_data = {q_b3, q_b2, q_b1, q_b0};
                 end
-
-
-                default: begin
-                    read_data = 32'b0;
-                end
-
+                default: read_data = 32'b0;
             endcase
-
         end
-
     end
 
 endmodule

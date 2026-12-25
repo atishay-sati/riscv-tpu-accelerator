@@ -91,8 +91,9 @@ module control_unit (
     localparam logic [2:0] STATE_DECODE      = 3'd2;
     localparam logic [2:0] STATE_EXECUTE     = 3'd3;
     localparam logic [2:0] STATE_MEMORY      = 3'd4;
-    localparam logic [2:0] STATE_MEMORY_WAIT = 3'd5;
-    localparam logic [2:0] STATE_WRITEBACK   = 3'd6;
+    localparam logic [2:0] STATE_MEMORY_WAIT    = 3'd5;
+    localparam logic [2:0] STATE_WRITEBACK      = 3'd6;
+    localparam logic [2:0] STATE_EXECUTE_COMMIT = 3'd7;
 
     //========================================================
     // State register
@@ -164,10 +165,11 @@ module control_unit (
 
                     end
 
-                    // Jumps must write PC + 4 into rd.
-                    else if (jump_instruction && register_write) begin
+                    // Branches and jumps register ALU/branch result in EXECUTE,
+                    // then commit pc_reg in STATE_EXECUTE_COMMIT (144 MHz path break).
+                    else if (branch_instruction || jump_instruction) begin
 
-                        current_state <= STATE_WRITEBACK;
+                        current_state <= STATE_EXECUTE_COMMIT;
 
                     end
 
@@ -178,8 +180,27 @@ module control_unit (
 
                     end
 
-                    // Branches and instructions without
-                    // register writeback finish here.
+                    // Instructions without register writeback finish here.
+                    else begin
+
+                        current_state <= STATE_FETCH;
+
+                    end
+
+                end
+
+                //================================================
+                // EXECUTE_COMMIT (registered branch/jump PC update)
+                //================================================
+
+                STATE_EXECUTE_COMMIT: begin
+
+                    if (jump_instruction && register_write) begin
+
+                        current_state <= STATE_WRITEBACK;
+
+                    end
+
                     else begin
 
                         current_state <= STATE_FETCH;
@@ -316,28 +337,32 @@ module control_unit (
 
                 alu_enable = 1'b1;
 
-                // Branches and jumps update the PC.
-                // Jumps continue to WRITEBACK when needed.
-                if (branch_instruction || jump_instruction) begin
-
-                    pc_commit = 1'b1;
-
-                    if (branch_instruction) begin
-                        instruction_done = 1'b1;
-                    end
-
-                end
-
-                // Instructions that do not write a register
-                // and do not access memory finish here.
-                else if (!memory_read &&
-                         !memory_write &&
-                         !register_write) begin
+                // Branches and jumps commit PC in STATE_EXECUTE_COMMIT
+                // so ALU -> branch_taken -> pc_reg is registered.
+                if (!branch_instruction &&
+                    !jump_instruction &&
+                    !memory_read &&
+                    !memory_write &&
+                    !register_write) begin
 
                     pc_commit = 1'b1;
 
                     instruction_done = 1'b1;
 
+                end
+
+            end
+
+            //================================================
+            // EXECUTE_COMMIT
+            //================================================
+
+            STATE_EXECUTE_COMMIT: begin
+
+                pc_commit = 1'b1;
+
+                if (branch_instruction) begin
+                    instruction_done = 1'b1;
                 end
 
             end

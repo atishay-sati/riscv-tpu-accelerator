@@ -51,7 +51,11 @@ module systolic_array_8x8 #(
     logic signed [DATA_WIDTH-1:0] a_bus [0:7][0:8];
     logic [DATA_WIDTH-1:0] b_bus [0:8][0:7];
 
-    logic clear_acc;
+    (* max_fanout = 16 *) logic clear_acc;
+
+    // Per-PE enable registers (64 FFs, driven by next_state == RUN) so each
+    // FF sits adjacent to its single PE (~18 loads) with zero latency change.
+    (* dont_touch = "true" *) logic [7:0][7:0] pe_enable_q;
 
     // Counts the 22 cycles needed for an 8x8 systolic wave
     logic [4:0] cycle_count;
@@ -89,7 +93,7 @@ module systolic_array_8x8 #(
                 ) pe (
                     .clk(clk),
                     .reset(reset),
-                    .enable(state == RUN),
+                    .enable(pe_enable_q[row][col]),
                     .clear_acc(clear_acc),
                     .b_signed(b_signed),
 
@@ -114,6 +118,7 @@ module systolic_array_8x8 #(
             done        <= 0;
             busy        <= 0;
             clear_acc   <= 0;
+            pe_enable_q <= '0;
         end else begin
             done      <= 0;
             clear_acc <= 0;
@@ -123,6 +128,7 @@ module systolic_array_8x8 #(
                 IDLE: begin
                     busy        <= 0;
                     cycle_count <= 0;
+                    pe_enable_q <= '0;
 
                     if (start) begin
                         state     <= CLEAR;
@@ -133,27 +139,32 @@ module systolic_array_8x8 #(
 
                 CLEAR: begin
                     // PEs receive clear_acc for this clock edge.
-                    // Multiplication remains disabled until RUN.
+                    // Enable PE streaming starting next cycle (RUN).
                     clear_acc   <= 0;
                     cycle_count <= 0;
                     state       <= RUN;
                     busy        <= 1;
+                    pe_enable_q <= '1;
                 end
 
                 RUN: begin
                     busy <= 1;
 
-                    if (cycle_count == 21) begin
-                        state <= DONE;
+                    // +2 drain cycles for 3-stage pipelined systolic_pe (21 -> 23)
+                    if (cycle_count == 23) begin
+                        state       <= DONE;
+                        pe_enable_q <= '0;
                     end else begin
                         cycle_count <= cycle_count + 1;
+                        pe_enable_q <= '1;
                     end
                 end
 
                 DONE: begin
-                    done  <= 1;
-                    busy  <= 0;
-                    state <= IDLE;
+                    done        <= 1;
+                    busy        <= 0;
+                    pe_enable_q <= '0;
+                    state       <= IDLE;
                 end
 
                 default: begin
@@ -162,6 +173,7 @@ module systolic_array_8x8 #(
                     busy        <= 0;
                     done        <= 0;
                     clear_acc   <= 0;
+                    pe_enable_q <= '0;
                 end
 
             endcase

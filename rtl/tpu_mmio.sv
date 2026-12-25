@@ -194,55 +194,10 @@ module tpu_mmio (
 
 
     //========================================================
-    // TPU PIXEL WRITE INTERFACE (SB)
-    //========================================================
-
-    always_comb begin
-        tpu_input_write_enable  = 1'b0;
-        tpu_input_write_address = 10'd0;
-        tpu_input_write_data    = write_data[7:0];
-
-        if (write_enable &&
-            (access_size == 2'b00) &&
-            (address >= INPUT_BASE) &&
-            (address <= INPUT_LAST) &&
-            !tpu_busy &&
-            !tpu_done &&
-            !tpu_train_done) begin
-
-            tpu_input_write_enable  = 1'b1;
-            tpu_input_write_address = address[9:0] - INPUT_BASE[9:0];
-        end
-    end
-
-
-    //========================================================
-    // CPU DELTA_O WRITE INTERFACE (SW to 0x10000420..0x1000049C)
-    //========================================================
-
-    always_comb begin
-        tpu_cpu_delta_write_enable  = 1'b0;
-        tpu_cpu_delta_write_address = score_delta_index;
-        tpu_cpu_delta_write_data    = $signed(write_data[7:0]);
-
-        if (write_enable &&
-            (access_size == 2'b10) &&
-            in_score_delta_window &&
-            !tpu_busy &&
-            !tpu_done &&
-            !tpu_train_done) begin
-
-            tpu_cpu_delta_write_enable = 1'b1;
-        end
-    end
-
-
-    //========================================================
     // TPU START COMMANDS (CONTROL_REG = 0x10000400)
-    //   Bit 0 = 1 -> Start forward inference (combinational, unchanged)
-    //   Bit 1 = 1 -> Start backpropagation (registered 1-cycle pulse
-    //                to isolate CPU ALU path from training FSM)
-    //   Bit 2 = 1 -> Start random weight init (registered 1-cycle pulse)
+    //   All CPU->TPU MMIO write & start signals are registered
+    //   (1-cycle posted write) to terminate instruction_register
+    //   and registered_memory_address cleanly at FFs.
     //========================================================
 
     logic control_write_valid;
@@ -253,27 +208,49 @@ module tpu_mmio (
         !tpu_busy &&
         !tpu_done &&
         !tpu_train_done &&
+        !tpu_start &&
         !tpu_train_start &&
         !tpu_init_random_start;
 
-    always_comb begin
-        tpu_start = 1'b0;
-        if (control_write_valid && write_data[0]) begin
-            tpu_start = 1'b1;
-        end
-    end
+    logic pixel_write_valid;
+    assign pixel_write_valid =
+        write_enable &&
+        (access_size == 2'b00) &&
+        (address >= INPUT_BASE) &&
+        (address <= INPUT_LAST) &&
+        !tpu_busy &&
+        !tpu_done &&
+        !tpu_train_done;
+
+    logic delta_write_valid;
+    assign delta_write_valid =
+        write_enable &&
+        (access_size == 2'b10) &&
+        in_score_delta_window &&
+        !tpu_busy &&
+        !tpu_done &&
+        !tpu_train_done;
 
 
     //========================================================
-    // CONFIGURATION REGISTERS & STICKY DONE FLAGS
+    // CONFIGURATION REGISTERS, POSTED WRITES & STICKY FLAGS
     //========================================================
 
     always_ff @(posedge clk) begin
         if (reset) begin
-            done_seen             <= 1'b0;
-            train_done_seen       <= 1'b0;
-            tpu_train_start       <= 1'b0;
-            tpu_init_random_start <= 1'b0;
+            done_seen                   <= 1'b0;
+            train_done_seen             <= 1'b0;
+            tpu_start                   <= 1'b0;
+            tpu_train_start             <= 1'b0;
+            tpu_init_random_start       <= 1'b0;
+
+            tpu_input_write_enable      <= 1'b0;
+            tpu_input_write_address     <= 10'd0;
+            tpu_input_write_data        <= 8'd0;
+
+            tpu_cpu_delta_write_enable  <= 1'b0;
+            tpu_cpu_delta_write_address <= 5'd0;
+            tpu_cpu_delta_write_data    <= 8'sd0;
 
             target_class_reg  <= 5'd0;
             out_lr_shift_reg  <= 5'd12;
@@ -284,27 +261,44 @@ module tpu_mmio (
             l2_enable_reg     <= 1'b0; // Enabled via TRAIN_CONFIG[26]
         end else begin
 
-            // Default one-cycle registered command pulses
-            tpu_train_start       <= 1'b0;
-            tpu_init_random_start <= 1'b0;
+            // Default one-cycle registered command/write pulses
+            tpu_start                  <= 1'b0;
+            tpu_train_start            <= 1'b0;
+            tpu_init_random_start      <= 1'b0;
+            tpu_input_write_enable     <= 1'b0;
+            tpu_cpu_delta_write_enable <= 1'b0;
 
-            if (control_write_valid && !write_data[0]) begin
-                if (write_data[1]) begin
+            // Posted pixel write into TPU input_memory
+            if (pixel_write_valid) begin
+                tpu_input_write_enable  <= 1'b1;
+                tpu_input_write_address <= address[9:0] - INPUT_BASE[9:0];
+                tpu_input_write_data    <= write_data[7:0];
+            end
+
+            // Posted delta_o write into training_controller
+            if (delta_write_valid) begin
+                tpu_cpu_delta_write_enable  <= 1'b1;
+                tpu_cpu_delta_write_address <= score_delta_index;
+                tpu_cpu_delta_write_data    <= $signed(write_data[7:0]);
+            end
+
+            if (control_write_valid) begin
+                if (write_data[0]) begin
+                    tpu_start <= 1'b1;
+                    done_seen <= 1'b0;
+                end else if (write_data[1]) begin
                     tpu_train_start <= 1'b1;
                     train_done_seen <= 1'b0;
                 end else if (write_data[2]) begin
                     tpu_init_random_start <= 1'b1;
                     train_done_seen       <= 1'b0;
                 end
-            end else if (tpu_train_done) begin
-                train_done_seen <= 1'b1;
+            end else begin
+                if (tpu_done)
+                    done_seen <= 1'b1;
+                if (tpu_train_done)
+                    train_done_seen <= 1'b1;
             end
-
-            // Inference sticky completion flag
-            if (tpu_start)
-                done_seen <= 1'b0;
-            else if (tpu_done)
-                done_seen <= 1'b1;
 
             // Aligned word writes to configuration registers
             if (write_enable &&
@@ -328,11 +322,13 @@ module tpu_mmio (
 
 
     //========================================================
-    // CPU READ DATA MUX (LW)
+    // CPU READ DATA MUX (REGISTERED 1-CYCLE TO MATCH BRAM)
     //========================================================
 
+    logic [31:0] read_data_comb;
+
     always_comb begin
-        read_data = 32'd0;
+        read_data_comb = 32'd0;
 
         if (mmio_select &&
             (access_size == 2'b10) &&
@@ -340,7 +336,7 @@ module tpu_mmio (
 
             if (in_score_delta_window) begin
                 // Sign-extend 8-bit score to 32-bit signed integer for C
-                read_data = {
+                read_data_comb = {
                     {24{tpu_score_read_data[7]}},
                     tpu_score_read_data
                 };
@@ -348,15 +344,11 @@ module tpu_mmio (
                 case (address)
 
                     CONTROL_REG: begin
-                        read_data = 32'd0;
+                        read_data_comb = 32'd0;
                     end
 
                     STATUS_REG: begin
-                        // Bit 0: tpu_busy (any op)
-                        // Bit 1: inference done_seen
-                        // Bit 2: tpu_train_busy
-                        // Bit 3: train_done_seen
-                        read_data = {
+                        read_data_comb = {
                             28'd0,
                             train_done_seen,
                             tpu_train_busy,
@@ -366,25 +358,25 @@ module tpu_mmio (
                     end
 
                     PREDICTION_REG: begin
-                        read_data = {
+                        read_data_comb = {
                             27'd0,
                             tpu_predicted_class
                         };
                     end
 
                     CYCLES_REG: begin
-                        read_data = tpu_inference_cycles;
+                        read_data_comb = tpu_inference_cycles;
                     end
 
                     TARGET_CLASS_REG: begin
-                        read_data = {
+                        read_data_comb = {
                             27'd0,
                             target_class_reg
                         };
                     end
 
                     TRAIN_CONFIG_REG: begin
-                        read_data = {
+                        read_data_comb = {
                             5'd0,
                             l2_enable_reg,
                             use_cpu_delta_reg,
@@ -399,11 +391,11 @@ module tpu_mmio (
                     end
 
                     TRAIN_CYCLES_REG: begin
-                        read_data = tpu_train_cycles;
+                        read_data_comb = tpu_train_cycles;
                     end
 
                     PACKET_INFO_REG: begin
-                        read_data = {
+                        read_data_comb = {
                             uart_slot_base,
                             5'd0,
                             uart_packet_mode,
@@ -412,11 +404,19 @@ module tpu_mmio (
                     end
 
                     default: begin
-                        read_data = 32'd0;
+                        read_data_comb = 32'd0;
                     end
 
                 endcase
             end
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            read_data <= 32'd0;
+        end else if (read_enable) begin
+            read_data <= read_data_comb;
         end
     end
 

@@ -66,13 +66,17 @@ module dense_tile_controller #(
     // FSM states
     // --------------------------------------------------------
 
-    localparam IDLE        = 3'b000;
-    localparam START_ARRAY = 3'b001;
-    localparam WAIT_ARRAY  = 3'b010;
-    localparam REDUCE      = 3'b011;
-    localparam FINISHED    = 3'b100;
+    localparam IDLE          = 4'd0;
+    localparam LOAD_OPERANDS = 4'd1;
+    localparam START_ARRAY   = 4'd2;
+    localparam WAIT_ARRAY    = 4'd3;
+    localparam REDUCE_S1     = 4'd4;
+    localparam REDUCE_S2     = 4'd5;
+    localparam REDUCE_S3     = 4'd6;
+    localparam REDUCE_S4     = 4'd7;
+    localparam FINISHED      = 4'd8;
 
-    logic [2:0] state;
+    logic [3:0] state;
 
     // --------------------------------------------------------
     // Systolic array signals
@@ -91,12 +95,19 @@ module dense_tile_controller #(
     logic outer_product_mode_reg;
 
     logic signed [DATA_WIDTH-1:0] matrix_a [0:7][0:7];
-    logic [DATA_WIDTH-1:0] matrix_b [0:7][0:7];
+    logic [DATA_WIDTH-1:0]        matrix_b [0:7][0:7];
+
+    // 16-byte registered boundary stage (128 FFs total) right before
+    // systolic_array_8x8 instead of duplicating full 8x8 matrices.
+    logic signed [DATA_WIDTH-1:0] a_in_q [0:7];
+    logic [DATA_WIDTH-1:0]        b_in_q [0:7];
 
     logic signed [ACC_WIDTH-1:0] matrix_c [0:7][0:7];
 
-    // Temporary combinational variable for row reduction.
-    logic signed [ACC_WIDTH+2:0] sum_temp;
+    // 3-stage pipelined row-reduction adder (1 CARRY4 add per cycle/row)
+    logic signed [ACC_WIDTH+2:0] s1 [0:7][0:3];
+    logic signed [ACC_WIDTH+2:0] s2 [0:7][0:1];
+    logic signed [ACC_WIDTH+2:0] s3 [0:7];
 
     integer r;
     integer c;
@@ -121,20 +132,24 @@ module dense_tile_controller #(
             for (int col = 0; col < 8; col++) begin
 
                 // Matrix A formatting
-                if (outer_product_mode_reg && (col != 0))
-                    matrix_a[row][col] = '0;
-                else
+                if (outer_product_mode_reg) begin
+                    if (col == 0)
+                        matrix_a[row][col] = a_in_q[row];
+                    else
+                        matrix_a[row][col] = '0;
+                end else begin
                     matrix_a[row][col] = weight_tile[row][col];
+                end
 
                 // Matrix B formatting
                 if (outer_product_mode_reg) begin
                     if (row == 0)
-                        matrix_b[row][col] = activation_tile[col];
+                        matrix_b[row][col] = b_in_q[col];
                     else
                         matrix_b[row][col] = '0;
                 end else begin
                     if (row == col)
-                        matrix_b[row][col] = activation_tile[row];
+                        matrix_b[row][col] = b_in_q[row];
                     else
                         matrix_b[row][col] = '0;
                 end
@@ -182,8 +197,16 @@ module dense_tile_controller #(
             b_signed_reg           <= 1'b0;
             outer_product_mode_reg <= 1'b0;
 
-            for (r = 0; r < 8; r = r + 1)
+            for (r = 0; r < 8; r = r + 1) begin
                 partial_sums[r] <= '0;
+                a_in_q[r]       <= '0;
+                b_in_q[r]       <= '0;
+                s3[r]           <= '0;
+                for (c = 0; c < 4; c = c + 1)
+                    s1[r][c] <= '0;
+                for (c = 0; c < 2; c = c + 1)
+                    s2[r][c] <= '0;
+            end
 
         end else begin
 
@@ -206,9 +229,26 @@ module dense_tile_controller #(
                         b_signed_reg           <= b_signed;
                         outer_product_mode_reg <= outer_product_mode;
                         busy                   <= 1;
-                        state                  <= START_ARRAY;
+                        state                  <= LOAD_OPERANDS;
 
                     end
+
+                end
+
+                // --------------------------------------------
+                // LOAD_OPERANDS: Register 16 boundary bytes
+                // one cycle before starting the systolic array.
+                // --------------------------------------------
+
+                LOAD_OPERANDS: begin
+
+                    for (r = 0; r < 8; r = r + 1) begin
+                        a_in_q[r] <= weight_tile[r][0];
+                        b_in_q[r] <= activation_tile[r];
+                    end
+
+                    busy  <= 1;
+                    state <= START_ARRAY;
 
                 end
 
@@ -233,36 +273,46 @@ module dense_tile_controller #(
                     busy <= 1;
 
                     if (array_done) begin
-                        state <= REDUCE;
+                        state <= REDUCE_S1;
                     end
 
                 end
 
                 // --------------------------------------------
-                // REDUCE: Sum each row of matrix_c into
-                // partial_sums[r] (for matrix-vector modes).
-                // In outer_product_mode, outer_products[r][c]
-                // is already valid in matrix_c.
+                // REDUCE_S1..S4: 3-stage pipelined row reduction
+                // (1 single 32-bit CARRY4 add per cycle/row).
                 // --------------------------------------------
 
-                REDUCE: begin
-
+                REDUCE_S1: begin
                     for (r = 0; r < 8; r = r + 1) begin
-
-                        sum_temp = '0;
-
-                        for (c = 0; c < 8; c = c + 1) begin
-
-                            sum_temp = sum_temp + matrix_c[r][c];
-
-                        end
-
-                        partial_sums[r] <= sum_temp;
-
+                        s1[r][0] <= matrix_c[r][0] + matrix_c[r][1];
+                        s1[r][1] <= matrix_c[r][2] + matrix_c[r][3];
+                        s1[r][2] <= matrix_c[r][4] + matrix_c[r][5];
+                        s1[r][3] <= matrix_c[r][6] + matrix_c[r][7];
                     end
+                    state <= REDUCE_S2;
+                end
 
+                REDUCE_S2: begin
+                    for (r = 0; r < 8; r = r + 1) begin
+                        s2[r][0] <= s1[r][0] + s1[r][1];
+                        s2[r][1] <= s1[r][2] + s1[r][3];
+                    end
+                    state <= REDUCE_S3;
+                end
+
+                REDUCE_S3: begin
+                    for (r = 0; r < 8; r = r + 1) begin
+                        s3[r] <= s2[r][0] + s2[r][1];
+                    end
+                    state <= REDUCE_S4;
+                end
+
+                REDUCE_S4: begin
+                    for (r = 0; r < 8; r = r + 1) begin
+                        partial_sums[r] <= s3[r];
+                    end
                     state <= FINISHED;
-
                 end
 
                 // --------------------------------------------

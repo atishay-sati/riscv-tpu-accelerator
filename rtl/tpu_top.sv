@@ -145,7 +145,7 @@ module tpu_top #(
     localparam FIND_MAX     = 3'd5;
     localparam FINISHED     = 3'd6;
 
-    logic [2:0] state;
+    (* max_fanout = 16 *) logic [2:0] state;
 
     logic hidden_start;
     logic output_start;

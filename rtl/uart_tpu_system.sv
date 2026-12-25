@@ -22,9 +22,10 @@ module uart_tpu_system #(
     // UART & PAYLOAD CONFIGURATION
     //========================================================
 
-    parameter integer CLOCK_FREQ_HZ = 100_000_000,
+    parameter integer CLOCK_FREQ_HZ = 144_000_000,
     parameter integer BAUD_RATE     = 3_000_000,
     parameter integer PAYLOAD_BYTES = 784,
+    parameter bit     USE_MMCM      = 1'b1,
 
     //========================================================
     // CPU CONFIGURATION (DATA_DEPTH=2048 -> 8 KiB, 8 slots)
@@ -88,6 +89,106 @@ module uart_tpu_system #(
     output logic       packet_error,
     output logic [4:0] predicted_class
 );
+
+    //========================================================
+    // 0. 144 MHz SINGLE-CLOCK DOMAIN (MMCME2_BASE + BUFG)
+    //    Input  : clk (W5, 100.000 MHz, CLKIN1_PERIOD = 10.0)
+    //    VCO    : 100 / 5 * 36.0 = 720.000 MHz
+    //    Output : 720 / 5.0      = 144.000 MHz (sys_clk)
+    //    Set USE_MMCM = 0 in simulation to bypass UNISIM.
+    //========================================================
+
+    localparam integer EFFECTIVE_CLOCK_FREQ_HZ = USE_MMCM ? 144_000_000 : CLOCK_FREQ_HZ;
+
+    logic sys_clk;
+    logic sys_reset;
+
+    generate
+        if (USE_MMCM) begin : gen_mmcm
+            logic clkfb_unbuf;
+            logic clkfb_buf;
+            logic sys_clk_unbuf;
+            logic mmcm_locked;
+
+            MMCME2_BASE #(
+                .BANDWIDTH          ("OPTIMIZED"),
+                .CLKFBOUT_MULT_F    (36.0),
+                .CLKFBOUT_PHASE     (0.0),
+                .CLKIN1_PERIOD      (10.0),
+                .CLKOUT0_DIVIDE_F   (5.0),
+                .CLKOUT0_DUTY_CYCLE (0.5),
+                .CLKOUT0_PHASE      (0.0),
+                .DIVCLK_DIVIDE      (5),
+                .REF_JITTER1        (0.010),
+                .STARTUP_WAIT       ("FALSE")
+            ) mmcm_inst (
+                .CLKIN1   (clk),
+                .CLKFBIN  (clkfb_buf),
+                .CLKFBOUT (clkfb_unbuf),
+                .CLKFBOUTB(),
+                .CLKOUT0  (sys_clk_unbuf),
+                .CLKOUT0B (),
+                .CLKOUT1  (),
+                .CLKOUT1B (),
+                .CLKOUT2  (),
+                .CLKOUT2B (),
+                .CLKOUT3  (),
+                .CLKOUT3B (),
+                .CLKOUT4  (),
+                .CLKOUT5  (),
+                .CLKOUT6  (),
+                .LOCKED   (mmcm_locked),
+                .PWRDWN   (1'b0),
+                .RST      (reset)
+            );
+
+            BUFG bufg_clkfb (
+                .I (clkfb_unbuf),
+                .O (clkfb_buf)
+            );
+
+            BUFG bufg_sys_clk (
+                .I (sys_clk_unbuf),
+                .O (sys_clk)
+            );
+
+            // 2-FF reset synchronizer: hold sys_reset asserted until
+            // external reset is deasserted AND mmcm_locked == 1.
+            wire async_rst = reset || !mmcm_locked;
+
+            (* ASYNC_REG = "TRUE" *) logic rst_sync_ff1;
+            (* ASYNC_REG = "TRUE" *) logic rst_sync_ff2;
+
+            // Balanced 3-stage post-ASYNC_REG reset pipeline with tighter leaf fanout:
+            //   rst_sync_ff2 (ASYNC_REG) -> rst_sync_s1 (1 FF local to MMCM)
+            //   -> rst_sync_s2 (max_fanout=8) -> rst_sync_ff3 (max_fanout=32) -> sys_reset
+            (* dont_touch = "true" *) logic rst_sync_s1;
+            (* max_fanout = 4, keep = "true" *) logic rst_sync_s2;
+            (* max_fanout = 24 *) logic rst_sync_ff3;
+
+            always_ff @(posedge sys_clk or posedge async_rst) begin
+                if (async_rst) begin
+                    rst_sync_ff1 <= 1'b1;
+                    rst_sync_ff2 <= 1'b1;
+                end else begin
+                    rst_sync_ff1 <= 1'b0;
+                    rst_sync_ff2 <= rst_sync_ff1;
+                end
+            end
+
+            always_ff @(posedge sys_clk) begin
+                rst_sync_s1  <= rst_sync_ff2;
+                rst_sync_s2  <= rst_sync_s1;
+                rst_sync_ff3 <= rst_sync_s2;
+            end
+
+            assign sys_reset = rst_sync_ff3;
+        end else begin : gen_no_mmcm
+            assign sys_clk   = clk;
+            assign sys_reset = reset;
+        end
+    endgenerate
+
 
     //========================================================
     // 1. PING-PONG SLOT CONFIGURATION
@@ -198,7 +299,7 @@ module uart_tpu_system #(
 
     // Hold CPU in reset until SYSTEM_WAIT_CPU has latched the active slot
     assign cpu_reset =
-        reset ||
+        sys_reset ||
         ~packet_received ||
         (system_state == SYSTEM_WAIT_PACKET) ||
         (system_state == SYSTEM_REARM);
@@ -215,8 +316,8 @@ module uart_tpu_system #(
 
     integer s;
 
-    always_ff @(posedge clk) begin
-        if (reset) begin
+    always_ff @(posedge sys_clk) begin
+        if (sys_reset) begin
             wr_ptr     <= 3'd0;
             rd_ptr     <= 3'd0;
             fifo_count <= 4'd0;
@@ -267,11 +368,11 @@ module uart_tpu_system #(
     //========================================================
 
     uart_rx #(
-        .CLOCK_FREQ_HZ(CLOCK_FREQ_HZ),
+        .CLOCK_FREQ_HZ(EFFECTIVE_CLOCK_FREQ_HZ),
         .BAUD_RATE    (BAUD_RATE)
     ) uart_receiver (
-        .clk          (clk),
-        .reset        (reset),
+        .clk          (sys_clk),
+        .reset        (sys_reset),
         .rx           (uart_rx_pin),
         .data_out     (rx_data),
         .data_valid   (rx_data_valid),
@@ -287,8 +388,8 @@ module uart_tpu_system #(
     uart_tpu_controller #(
         .PAYLOAD_BYTES(PAYLOAD_BYTES)
     ) packet_controller (
-        .clk                   (clk),
-        .reset                 (reset),
+        .clk                   (sys_clk),
+        .reset                 (sys_reset),
         .rx_data               (rx_data),
         .rx_data_valid         (rx_data_valid),
         .rx_framing_error      (rx_framing_error),
@@ -327,7 +428,7 @@ module uart_tpu_system #(
         .OUTPUT_MULTIPLIERS_FILE(OUTPUT_MULTIPLIERS_FILE),
         .OUTPUT_SHIFTS_FILE     (OUTPUT_SHIFTS_FILE)
     ) cpu (
-        .clk                      (clk),
+        .clk                      (sys_clk),
         .reset                    (cpu_reset),
         .external_write_enable    (external_write_enable),
         .external_write_address   (external_write_address),
@@ -336,7 +437,7 @@ module uart_tpu_system #(
         .uart_packet_param        (active_packet_param),
         .uart_slot_base           (active_slot_base),
         .tpu_reset_override_enable(1'b1),
-        .tpu_reset_override       (reset),
+        .tpu_reset_override       (sys_reset),
         .pc                       (cpu_pc),
         .current_instruction      (cpu_instruction),
         .current_state            (cpu_state),
@@ -353,8 +454,8 @@ module uart_tpu_system #(
     // 10. CONSUMER TRANSACTION CONTROLLER
     //========================================================
 
-    always_ff @(posedge clk) begin
-        if (reset) begin
+    always_ff @(posedge sys_clk) begin
+        if (sys_reset) begin
             system_state        <= SYSTEM_WAIT_PACKET;
             active_packet_mode  <= 3'd0;
             active_packet_param <= 8'd0;
@@ -411,11 +512,11 @@ module uart_tpu_system #(
     //========================================================
 
     uart_tx #(
-        .CLOCK_FREQ_HZ(CLOCK_FREQ_HZ),
+        .CLOCK_FREQ_HZ(EFFECTIVE_CLOCK_FREQ_HZ),
         .BAUD_RATE    (BAUD_RATE)
     ) uart_transmitter (
-        .clk     (clk),
-        .reset   (reset),
+        .clk     (sys_clk),
+        .reset   (sys_reset),
         .data_in (tx_data),
         .tx_start(tx_start),
         .tx      (uart_tx_pin),

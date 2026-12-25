@@ -81,113 +81,89 @@ module systolic_pe #(
 );
 
     // ========================================================
-    // 1. Internal signals
+    // 1. 3-Stage DSP48E1 Pipeline Registers (AREG/BREG -> MREG -> PREG)
     // ========================================================
 
-    // 9-bit signed representation of b_in:
-    //   - When b_signed = 0: {1'b0, b_in}       ->    0 to +255
-    //   - When b_signed = 1: {b_in[MSB], b_in}  -> -128 to +127
+    // S1: Registered inputs for DSP48E1 A/B registers
+    logic signed [DATA_WIDTH-1:0] a_s1;
+    logic signed [DATA_WIDTH:0]   b_ext_s1;
+    logic                         en_s1;
+    logic                         clr_s1;
 
-    logic signed [DATA_WIDTH:0] activation_extended;
-
-    // Full multiplication result.
-    // Signed 8-bit * signed 9-bit fits without overflow in a
-    // signed 17-bit product (-32,640 to +32,385).
-    //
-    // IMPORTANT:
-    // Encourage Vivado to map this multiplication into
-    // a single DSP48E1 slice rather than LUT logic.
-
+    // S2: Registered product for DSP48E1 M register
     (* use_dsp = "yes" *)
-    logic signed [(2*DATA_WIDTH):0] product;
+    logic signed [(2*DATA_WIDTH):0] prod_s2;
+    logic                           en_s2;
+    logic                           clr_s2;
 
-    // Sign-extended multiplication result matching ACC_WIDTH.
-
-    logic signed [ACC_WIDTH-1:0] product_extended;
-
-    // Internal running accumulator register.
-
+    // S3: Running accumulator mapped to DSP48E1 P register
     logic signed [ACC_WIDTH-1:0] accumulator;
 
-
-    // ========================================================
-    // 2. Combinational arithmetic
-    // ========================================================
-
-    // Extend b_in by 1 bit according to the selected sign mode.
+    // 9-bit signed extension of b_in
+    logic signed [DATA_WIDTH:0] activation_extended;
+    logic signed [ACC_WIDTH-1:0] prod_ext_s2;
 
     assign activation_extended = {
         (b_signed ? b_in[DATA_WIDTH-1] : 1'b0),
         b_in
     };
 
-    // Signed multiplication mapped into the PE's DSP48E1 slice.
-
-    assign product = a_in * activation_extended;
-
-    // Sign-extend the 17-bit product to 32 bits before adding.
-
-    assign product_extended = {
-        {(ACC_WIDTH-(2*DATA_WIDTH+1)){product[(2*DATA_WIDTH)]}},
-        product
+    assign prod_ext_s2 = {
+        {(ACC_WIDTH-(2*DATA_WIDTH+1)){prod_s2[(2*DATA_WIDTH)]}},
+        prod_s2
     };
-
-    // Expose the internal accumulator continuously.
 
     assign acc_out = accumulator;
 
 
     // ========================================================
-    // 3. Sequential operation
+    // 2. Sequential 3-stage multiply-accumulate + wavefront forwarding
     // ========================================================
 
     always_ff @(posedge clk) begin
 
         if (reset) begin
 
-            // Reset the accumulated result.
+            a_s1        <= '0;
+            b_ext_s1    <= '0;
+            en_s1       <= 1'b0;
+            clr_s1      <= 1'b0;
+
+            prod_s2     <= '0;
+            en_s2       <= 1'b0;
+            clr_s2      <= 1'b0;
 
             accumulator <= '0;
 
-            // Clear forwarded systolic data.
-
-            a_out <= '0;
-            b_out <= '0;
+            a_out       <= '0;
+            b_out       <= '0;
 
         end
 
         else begin
 
-            // ------------------------------------------------
-            // Clear accumulator before a new tile run
-            // ------------------------------------------------
+            // Stage 1: Capture DSP A/B operands & control
+            a_s1     <= a_in;
+            b_ext_s1 <= activation_extended;
+            en_s1    <= enable;
+            clr_s1   <= clear_acc;
 
-            if (clear_acc) begin
+            // Stage 2: Registered signed multiply (MREG)
+            prod_s2  <= a_s1 * b_ext_s1;
+            en_s2    <= en_s1;
+            clr_s2   <= clr_s1;
 
+            // Stage 3: Accumulate / clear (PREG)
+            if (clr_s2) begin
                 accumulator <= '0;
-
+            end else if (en_s2) begin
+                accumulator <= accumulator + prod_ext_s2;
             end
 
-            // ------------------------------------------------
-            // Multiply and accumulate during systolic streaming
-            // ------------------------------------------------
-
-            else if (enable) begin
-
-                accumulator <= accumulator
-                             + product_extended;
-
-            end
-
-            // ------------------------------------------------
-            // Forward operands to neighbor PEs
-            // ------------------------------------------------
-
+            // Preserve exact 1-cycle PE-to-PE systolic wavefront
             if (enable) begin
-
                 a_out <= a_in;
                 b_out <= b_in;
-
             end
 
         end
