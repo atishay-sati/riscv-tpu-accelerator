@@ -1,7 +1,7 @@
 `timescale 1ns / 1ps
 
 // ============================================================
-// Testbench: tb_uart_tpu_120mhz_system
+// Testbench: tb_uart_tpu_144mhz_system
 //
 // Purpose:
 //   End-to-end Stage 0 verification of the single-domain
@@ -23,7 +23,7 @@
 //     Test 3: 0xCC Wipe + Scratch Training -> Class 7 + 0xAA persistence
 // ============================================================
 
-module tb_uart_tpu_120mhz_system #(
+module tb_uart_tpu_144mhz_system #(
     parameter bit TEST_USE_MMCM = 1'b1
 );
 
